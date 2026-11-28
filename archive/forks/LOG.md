@@ -763148,3 +763148,4 @@ A probe started twice in one minute; both copies signed records from the same ch
 - 2026-11-28T16:17Z moved aws/2026-11-28/1613.jsonl: 36 records, seq 1054405-1054440, at 2026-11-28T16:13:14.902Z
 - 2026-11-28T16:17Z moved aws/2026-11-28/1614.jsonl: 36 records, seq 1054441-1054476, at 2026-11-28T16:14:14.893Z
 - 2026-11-28T16:17Z moved aws/2026-11-28/1615.jsonl: 36 records, seq 1054477-1054512, at 2026-11-28T16:15:15.283Z
+- 2026-11-28T16:25Z moved aws/2026-11-27/1802.jsonl: 36 records, seq 1006489-1006524, at 2026-11-27T18:02:14.499Z

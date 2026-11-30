@@ -1,5 +1,6 @@
-# GitHub Actions probe network. Each run probes 6 times a minute for 6 minutes. Runs queue instead of overlapping
-# (concurrency), which keeps the signed chain linear.
+# GitHub Actions probe network. Each run probes 6 times a minute for 55 minutes (repository variable PROBE_MINUTES),
+# saving every 5 minutes. Runs queue instead of overlapping (concurrency), which keeps the signed chain linear; a start
+# that arrives while a run is going waits, and a newer start replaces it (shown as "cancelled", harmless).
 #
 # What starts a run (fix 3: never anything inside AWS, so an AWS outage can't silence a counted network):
 #   - the Cloudflare Worker's timer, at minutes 3, 8, 13, ... (workers/src/index.js; started_by=cloudflare-cron)
@@ -35,7 +36,7 @@ env:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 75
     steps:
       # GitHub's git service sometimes drops HTTP/2 connections ("Error in the HTTP2 framing layer"); HTTP/1.1 avoids it
       - run: git config --global http.version HTTP/1.1
@@ -60,17 +61,34 @@ jobs:
       - name: Probe to the data branch
         if: vars.STORAGE != 'r2'
         run: |
+          # One long run that saves every 5 minutes while the probe keeps going (fix of 30 Nov 2026): 6-minute runs
+          # spent ~1.5 of every ~7.5 minutes on checkout and saving with no probing, capping coverage near 75-80%.
+          # The probe writes into out/ (its own folder, never touched by git); each save copies the finished minute
+          # files into store/ with a matching head (scripts/checkpoint.py), so saving never races the probe.
           bash scripts/data_branch.sh open store
-          python -m probe.run --network github --minutes 6 --local store
-          if [ -n "${{ vars.REF_BUCKET }}" ]; then          # copy the reference probe's results (AWS Lambda, Oregon)
-            for d in $(date -u -d yesterday +%F) $(date -u +%F); do
-              aws s3 sync --only-show-errors "s3://${{ vars.REF_BUCKET }}/runs/aws/$d" "store/runs/aws/$d" || true
-            done
-            aws s3 cp --only-show-errors "s3://${{ vars.REF_BUCKET }}/chains/aws/head.json" store/chains/aws/head.json || true
-          fi
-          if [ -n "${{ vars.CF_PROBE_URL }}" ]; then        # copy the Cloudflare probe's results (second operator)
-            python scripts/pull_cloudflare.py --url "${{ vars.CF_PROBE_URL }}" --store store || echo "cloudflare pull failed"
-          fi
-          for n in aws cloudflare; do python scripts/prune_forks.py --store store --network $n || true; done
-          python -m probe.status --local store --keys keys --config trigger_v1_rolling.json || echo "status build failed (probe data still saved)"
-          bash scripts/data_branch.sh save store "probe github $(date -u +%Y-%m-%dT%H:%MZ)"
+          mkdir -p out/chains/github
+          [ -f store/chains/github/head.json ] && cp store/chains/github/head.json out/chains/github/head.json
+          save() {
+            python scripts/checkpoint.py --src out --dst store --network github
+            if [ -n "${{ vars.REF_BUCKET }}" ]; then          # copy the reference probe's results (AWS Lambda, Oregon)
+              for d in $(date -u -d yesterday +%F) $(date -u +%F); do
+                aws s3 sync --only-show-errors "s3://${{ vars.REF_BUCKET }}/runs/aws/$d" "store/runs/aws/$d" || true
+              done
+              aws s3 cp --only-show-errors "s3://${{ vars.REF_BUCKET }}/chains/aws/head.json" store/chains/aws/head.json || true
+            fi
+            if [ -n "${{ vars.CF_PROBE_URL }}" ]; then        # copy the Cloudflare probe's results (second operator)
+              python scripts/pull_cloudflare.py --url "${{ vars.CF_PROBE_URL }}" --store store || echo "cloudflare pull failed"
+            fi
+            for n in aws cloudflare; do python scripts/prune_forks.py --store store --network $n || true; done
+            python -m probe.status --local store --keys keys --config trigger_v1_rolling.json || echo "status build failed (probe data still saved)"
+            bash scripts/data_branch.sh save store "probe github $(date -u +%Y-%m-%dT%H:%MZ)"
+          }
+          python -m probe.run --network github --minutes ${{ vars.PROBE_MINUTES || 55 }} --local out &
+          probe=$!
+          while kill -0 $probe 2>/dev/null; do
+            for i in $(seq 30); do kill -0 $probe 2>/dev/null || break; sleep 10; done
+            kill -0 $probe 2>/dev/null && { save || echo "checkpoint save failed; the next one retries"; }
+          done
+          status=0; wait $probe || status=$?
+          save
+          exit $status

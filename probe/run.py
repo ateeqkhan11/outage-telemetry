@@ -1,6 +1,6 @@
 """Run the probe: every minute, run all checks at once, seal the results onto this network's chain, save them.
 
-  python -m probe.run --network github --minutes 6             # in GitHub Actions (scheduled every 5 minutes)
+  python -m probe.run --network github --minutes 55 --local out # in GitHub Actions (saved every 5 minutes)
   python -m probe.run --network local --minutes 30 --local out # on your laptop, results under ./out
 
 Records are written one object per minute, and the chain head after each minute, so a run killed half-way loses

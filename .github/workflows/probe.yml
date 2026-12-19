@@ -1,4 +1,4 @@
-# GitHub Actions probe network. Each run probes 6 times a minute for 55 minutes (repository variable PROBE_MINUTES),
+# GitHub Actions probe network. Each run probes 6 times a minute for 110 minutes (repository variable PROBE_MINUTES),
 # saving every 5 minutes. Runs queue instead of overlapping (concurrency), which keeps the signed chain linear; a start
 # that arrives while a run is going waits, and a newer start replaces it (shown as "cancelled", harmless).
 #
@@ -36,7 +36,7 @@ env:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 130
     steps:
       # GitHub's git service sometimes drops HTTP/2 connections ("Error in the HTTP2 framing layer"); HTTP/1.1 avoids it
       - run: git config --global http.version HTTP/1.1
@@ -83,7 +83,7 @@ jobs:
             python -m probe.status --local store --keys keys --config trigger_v1_rolling.json || echo "status build failed (probe data still saved)"
             bash scripts/data_branch.sh save store "probe github $(date -u +%Y-%m-%dT%H:%MZ)"
           }
-          python -m probe.run --network github --minutes ${{ vars.PROBE_MINUTES || 55 }} --local out &
+          python -m probe.run --network github --minutes ${{ vars.PROBE_MINUTES || 110 }} --local out &
           probe=$!
           while kill -0 $probe 2>/dev/null; do
             for i in $(seq 30); do kill -0 $probe 2>/dev/null || break; sleep 10; done

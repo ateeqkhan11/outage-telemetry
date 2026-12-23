@@ -1,0 +1,106 @@
+{
+  "built_at": "2026-12-23T06:01:56Z",
+  "date": "2026-12-22",
+  "networks": {
+    "aws": {
+      "chain_valid": true,
+      "first_prev": "9557c659b09e490f49332176b6e3170eb5fc4212f08cae3dba0538e2cad44a3c",
+      "first_seq": 2263177,
+      "gaps": [
+        [
+          "2026-12-22T15:18Z",
+          "2026-12-22T15:18Z"
+        ],
+        [
+          "2026-12-22T21:03Z",
+          "2026-12-22T21:03Z"
+        ]
+      ],
+      "last_hash": "dcec8f088d98f3cb7a9d0efe2929491764368600af415b84ac8636acf03a5d6c",
+      "last_seq": 2314944,
+      "longest_gap_min": 1,
+      "minutes_covered": 1438,
+      "minutes_in_day": 1440,
+      "problems": [],
+      "records": 51768,
+      "sha256": "0fe111491e184679cd9ea9c23767b8e680f9a81e2a9e218ff641ea1498e30b99"
+    },
+    "cloudflare": {
+      "chain_valid": true,
+      "first_prev": "d1a47f03487340307c7dd242b955efc07a8d19a034a7d9b53dacf19cc862e7b4",
+      "first_seq": 2074825,
+      "gaps": [],
+      "last_hash": "bbcf0b614c66c1e32ee8707f01cc0b73ccefd075206d186c92e4bc67b897bd4b",
+      "last_seq": 2126664,
+      "longest_gap_min": 0,
+      "minutes_covered": 1440,
+      "minutes_in_day": 1440,
+      "problems": [],
+      "records": 51840,
+      "sha256": "30cd27cf67276831c65b8c13c7325d2a6217efac0769587ad3cb5ef4270aedff"
+    },
+    "github": {
+      "chain_valid": true,
+      "first_prev": "b7e71f29bd8c7ffcdeb0724139932e6abf2efd5d8fb2b67d6f5501dc2710a741",
+      "first_seq": 1948717,
+      "gaps": [
+        [
+          "2026-12-22T01:42Z",
+          "2026-12-22T01:44Z"
+        ],
+        [
+          "2026-12-22T03:35Z",
+          "2026-12-22T03:37Z"
+        ],
+        [
+          "2026-12-22T05:28Z",
+          "2026-12-22T05:30Z"
+        ],
+        [
+          "2026-12-22T07:21Z",
+          "2026-12-22T07:23Z"
+        ],
+        [
+          "2026-12-22T09:14Z",
+          "2026-12-22T09:17Z"
+        ],
+        [
+          "2026-12-22T11:08Z",
+          "2026-12-22T11:10Z"
+        ],
+        [
+          "2026-12-22T13:01Z",
+          "2026-12-22T13:04Z"
+        ],
+        [
+          "2026-12-22T14:55Z",
+          "2026-12-22T14:57Z"
+        ],
+        [
+          "2026-12-22T16:48Z",
+          "2026-12-22T16:50Z"
+        ],
+        [
+          "2026-12-22T18:41Z",
+          "2026-12-22T18:45Z"
+        ],
+        [
+          "2026-12-22T20:36Z",
+          "2026-12-22T20:38Z"
+        ],
+        [
+          "2026-12-22T22:29Z",
+          "2026-12-22T22:31Z"
+        ]
+      ],
+      "last_hash": "f6185f2ce9172ac17a2e0840247fdd5d942ff9faa07a4e1a025db7a0af0387db",
+      "last_seq": 1999116,
+      "longest_gap_min": 5,
+      "minutes_covered": 1400,
+      "minutes_in_day": 1440,
+      "problems": [],
+      "records": 50400,
+      "sha256": "22648f58759a5ef1c77439d76c561758756386029cdc7dc89bfa3d7568f4d8ea"
+    }
+  }
+}

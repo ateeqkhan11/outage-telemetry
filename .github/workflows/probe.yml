@@ -76,6 +76,8 @@ jobs:
               done
               aws s3 cp --only-show-errors "s3://${{ vars.REF_BUCKET }}/chains/aws/head.json" store/chains/aws/head.json || true
             fi
+            # Sync recopies forks that prune already moved to archive/; drop those copies before prune and commit.
+            python scripts/drop_recopied_forks.py --store store --network aws || true
             if [ -n "${{ vars.CF_PROBE_URL }}" ]; then        # copy the Cloudflare probe's results (second operator)
               python scripts/pull_cloudflare.py --url "${{ vars.CF_PROBE_URL }}" --store store || echo "cloudflare pull failed"
             fi

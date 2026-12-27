@@ -11,6 +11,7 @@ the same relative path and the same bytes. Archive copies are never deleted.
 
 A matching file is left in runs/ and reported when:
   - any of its records is on the continuing main chain, or the main chain cannot be determined;
+  - the walk back from head.json stops at a missing prev hash before the chain start (64 zeros);
   - it is the only remaining runs/ file for a minute the daily manifest would count as covered.
 """
 import argparse
@@ -20,6 +21,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import prune_forks  # noqa: E402
+
+# First record on a network chain: prev is 64 zeros (see docs/RECORD_FORMAT.md).
+GENESIS = "0" * 64
 
 
 def archive_copy(root: Path, network: str, run_file: Path) -> Path:
@@ -59,6 +63,18 @@ def hashes_in(path: Path):
     return hashes
 
 
+def walk_reaches_start(by_hash: dict, main: set) -> bool:
+    """True when the walk back from the head reached the first record.
+
+    The first record marks the start with prev = 64 zeros. A normal start is not a gap.
+    The walk is incomplete when it stops because the next prev hash is missing from runs/.
+    """
+    if not main:
+        return False
+    starts = [by_hash[h] for h in main if by_hash[h].get("prev") not in by_hash]
+    return len(starts) == 1 and starts[0].get("prev") == GENESIS
+
+
 def main_chain(root: Path, network: str):
     """(main hash set or None, reason if the chain cannot be determined)."""
     head_p = root / "chains" / network / "head.json"
@@ -71,7 +87,10 @@ def main_chain(root: Path, network: str):
     by_hash, _ = prune_forks.load(root, network)
     if head_hash not in by_hash:
         return None, "head record not in runs/"
-    return prune_forks.main_path(by_hash, head_hash), None
+    main = prune_forks.main_path(by_hash, head_hash)
+    if not walk_reaches_start(by_hash, main):
+        return None, "main chain could not be fully determined"
+    return main, None
 
 
 def plan(root: Path, network: str):

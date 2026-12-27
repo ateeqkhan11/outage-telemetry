@@ -6,6 +6,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import drop_recopied_forks  # noqa: E402
 import prune_forks  # noqa: E402
 
+GENESIS = drop_recopied_forks.GENESIS
+
 
 def rec(seq, prev, tag="", minute=None):
     hhmm = f"{seq:02d}"
@@ -34,7 +36,7 @@ def set_head(root, net, h):
     p.write_text(json.dumps({"hash": h}))
 
 
-def chain(n, start_prev="genesis"):
+def chain(n, start_prev=GENESIS):
     out, prev = [], start_prev
     for i in range(1, n + 1):
         r = rec(i, prev)
@@ -123,6 +125,32 @@ def test_different_bytes_are_not_dropped(tmp_path):
     assert drops == []
     drop_recopied_forks.main(["--store", str(tmp_path), "--network", "aws"])
     assert (tmp_path / "runs/aws/2026-11-28/0002x.jsonl").exists()
+
+
+def test_keeps_recopied_main_chain_file_when_walk_stops_at_a_gap(tmp_path):
+    """Older main-chain file missing from runs/; recopied pre-gap main file must stay."""
+    main = chain(8)
+    before_gap = main[:2]
+    write_archive(tmp_path, "aws", "2026-11-27", "0001.jsonl", before_gap)
+    write_run(tmp_path, "aws", "2026-11-27", "0001.jsonl", before_gap)  # recopied by sync
+    # main[2:4] (the older main-chain file that continues the walk) is missing from runs/
+    write_run(tmp_path, "aws", "2026-11-28", "0005.jsonl", main[4:])
+    # Another runs/ file already covers the recopied file's minutes, so a complete walk
+    # would otherwise allow a drop.
+    coverage = [rec(2, "other", "c", before_gap[0]["minute"]),
+                rec(3, "h2c", "c", before_gap[1]["minute"])]
+    write_run(tmp_path, "aws", "2026-11-27", "cover.jsonl", coverage)
+    set_head(tmp_path, "aws", main[-1]["hash"])
+
+    drops, notes = drop_recopied_forks.plan(tmp_path, "aws")
+    assert drops == []
+    assert any("could not be fully determined" in n for n in notes)
+
+    drop_recopied_forks.main(["--store", str(tmp_path), "--network", "aws"])
+    assert (tmp_path / "runs/aws/2026-11-27/0001.jsonl").exists()
+    assert (tmp_path / "archive/forks/aws/2026-11-27/0001.jsonl").exists()
+    assert (tmp_path / "runs/aws/2026-11-27/cover.jsonl").exists()
+    assert (tmp_path / "runs/aws/2026-11-28/0005.jsonl").exists()
 
 
 def test_prune_does_not_rearchive_after_drop(tmp_path):

@@ -1,5 +1,6 @@
 """Acceptance tests 1-15 for server/runner.py (SRE spec, Dec 29, 2026). Offline: fake clock, fake checks, temp keys."""
 import base64
+import errno
 import json
 import os
 import signal
@@ -383,7 +384,8 @@ def test_never_overwrite_writes_dup_seq_file(tmp_path):
     r2.start()
     # force a rewrite of the same minute name
     recs = [json.loads(l) for l in before.decode().splitlines()]
-    p = r2.write_minute("2026-12-29T12:00Z", recs)
+    other = [dict(x, host="gcp other") for x in recs]   # different bytes: a real conflict, never overwritten
+    p = r2.write_minute("2026-12-29T12:00Z", other)
     assert p.name == f"1200-dup-{recs[0]['seq']}.jsonl"
     assert (spool / "runs" / "gcp" / "2026-12-29" / "1200.jsonl").read_bytes() == before
 
@@ -397,3 +399,49 @@ def test_16_gap_marker_ignored_by_scoring_and_gap_only_minute_not_covered(tmp_pa
     assert all(not nets for nets in counts.values())
     assert covered_minutes([gap]) == set()
     assert covered_minutes([gap, dict(gap, service="s3", minute="2026-12-29T12:06Z")]) == {"2026-12-29T12:06Z"}
+
+
+def test_enospc_retry_after_partial_write_does_not_create_dup(tmp_path, monkeypatch):
+    """SRE final QA item 6: if the file was written but the directory fsync hit ENOSPC, the retry must not
+    write an identical -dup- file, and no .tmp is left behind."""
+    r = make(tmp_path)
+    r.start()
+    r.serve(max_rounds=5)
+    real = rn.fsync_dir
+    calls = {"n": 0}
+
+    def flaky(path):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(path)
+
+    monkeypatch.setattr(rn, "fsync_dir", flaky)
+    r.shutdown()   # first write hits ENOSPC; shutdown's second flush retries it
+    day = tmp_path / "spool" / "runs" / "gcp" / "2026-12-29"
+    assert calls["n"] >= 2
+    r.flush_pending()
+    names = sorted(p.name for p in day.iterdir())
+    assert names == ["1200.jsonl"], names
+    assert r.pending == []
+    head = json.loads((tmp_path / "spool" / "chains" / "gcp" / "head.json").read_text())
+    assert head["minute"] == "2026-12-29T12:00Z"
+
+
+def test_enospc_during_tmp_write_leaves_no_tmp(tmp_path, monkeypatch):
+    day = tmp_path / "d"
+    real_open = open
+
+    def boom(path, mode="r", *a, **k):
+        f = real_open(path, mode, *a, **k)
+        if str(path).endswith(".tmp") and "w" in mode:
+            f.write(b"partial")
+            f.close()
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return f
+
+    monkeypatch.setattr("builtins.open", boom)
+    with pytest.raises(OSError):
+        rn.write_new(day / "1200.jsonl", b"data\n")
+    monkeypatch.undo()
+    assert not list(day.glob("*.tmp"))

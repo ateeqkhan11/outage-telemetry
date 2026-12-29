@@ -182,17 +182,26 @@ def write_new(path: Path, data: bytes) -> None:
     """Write <name>.tmp, fsync it, link it into place (fails if the file exists), fsync the directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
     try:
-        os.link(tmp, path)
-    finally:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+    except OSError:
         try:
             os.unlink(tmp)
         except FileNotFoundError:
             pass
+        raise
+    try:
+        os.link(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+    os.unlink(tmp)
     fsync_dir(path.parent)
 
 
@@ -464,6 +473,10 @@ class Runner:
         try:
             write_new(path, data)
         except FileExistsError:
+            if path.read_bytes() == data:
+                # An earlier attempt wrote this exact file but failed afterwards (e.g. ENOSPC on the
+                # directory fsync). It is already written: only finish the head.
+                return self._finish_head(minute, records, path)
             seq0 = records[0]["seq"]
             path = d / f"{hhmm}-dup-{seq0}.jsonl"
             log(f"ERROR: {self.network}: {hhmm}.jsonl already exists; writing {path.name} instead (never overwrite)", err=True)
@@ -473,8 +486,13 @@ class Runner:
                     write_new(path, data)
                     break
                 except FileExistsError:
+                    if path.read_bytes() == data:
+                        return self._finish_head(minute, records, path)
                     path = d / f"{hhmm}-dup-{seq0}-{n}.jsonl"
                     n += 1
+        return self._finish_head(minute, records, path)
+
+    def _finish_head(self, minute: str, records: List[dict], path: Path) -> Path:
         last = records[-1]
         atomic_write(self.head_path(), json.dumps({"seq": last["seq"], "hash": last["hash"], "at": last["at"],
                                                    "minute": minute}).encode())

@@ -16,6 +16,11 @@ Files that mix main-path and off-path records, and off-path records whose ancest
 in place and reported.
 """
 import argparse
+import sys
+from pathlib import Path as _P
+
+sys.path.insert(0, str(_P(__file__).resolve().parent.parent))
+from probe.chainpick import undecided_files  # noqa: E402
 import json
 import shutil
 import sys
@@ -82,7 +87,12 @@ def plan(root: Path, network: str):
     main = main_path(by_hash, head_hash)
     fork = forked(by_hash, main)
     moves, notes = [], []
+    held = undecided_files(root, network)
     for f, recs in files.items():
+        rel = f.relative_to(root).as_posix()
+        if rel in held:
+            notes.append(f"{network}: {f.parent.name}/{f.name} is held by chainpick (undecided siblings); left in place")
+            continue
         off = [r for r in recs if r["hash"] not in main]
         if not off:
             continue

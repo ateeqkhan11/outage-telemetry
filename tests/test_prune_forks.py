@@ -38,7 +38,10 @@ def test_moves_only_the_abandoned_branch(tmp_path):
     write(tmp_path, "aws", "2026-11-28", "0002.jsonl", main[3:])
     fork = [rec(4, main[2]["hash"], "x"), rec(5, "h4x", "x")]          # second run in the same minute
     write(tmp_path, "aws", "2026-11-28", "0002b.jsonl", fork)
-    set_head(tmp_path, "aws", main[-1]["hash"])
+    # A later file continues from the main branch, which is what decides the sibling (chainpick holds
+    # siblings until a later file links back to one of them).
+    write(tmp_path, "aws", "2026-11-28", "0003.jsonl", [rec(7, main[-1]["hash"]), rec(8, "h7")])
+    set_head(tmp_path, "aws", "h8")
     assert prune_forks.main(["--store", str(tmp_path), "--network", "aws"]) == 0
     assert (tmp_path / "archive/forks/aws/2026-11-28/0002b.jsonl").exists()
     assert (tmp_path / "runs/aws/2026-11-27/0001.jsonl").exists()

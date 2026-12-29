@@ -54,6 +54,8 @@ def test_drops_recopied_archive_file_and_keeps_main_chain(tmp_path):
             rec(5, "h4x", "x", "2026-11-28T00:05Z")]
     write_archive(tmp_path, "aws", "2026-11-28", "0002b.jsonl", fork)
     write_run(tmp_path, "aws", "2026-11-28", "0002b.jsonl", fork)   # recopied by sync
+    # A later file continues from the main branch, so the sibling is decided rather than held.
+    write_run(tmp_path, "aws", "2026-11-28", "0003.jsonl", [rec(7, main[-1]["hash"]), rec(8, "h7")])
     # A main-chain file that also exists in archive (mistaken earlier archive) must stay.
     write_archive(tmp_path, "aws", "2026-11-28", "0002.jsonl", main[3:])
     set_head(tmp_path, "aws", main[-1]["hash"])

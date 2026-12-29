@@ -152,3 +152,30 @@ def walk_chain(segments: List[Segment], start_hash: str = GENESIS, start_seq: in
     return ChainWalk(chain=chain, held=held, abandoned=abandoned,
                      tip={"seq": cur_seq, "hash": cur_hash, "at": cur_at},
                      unlinked=unlinked, corrupt=corrupt)
+
+
+def undecided_files(root: Path, network: str) -> set:
+    """Relative paths of files chainpick is still holding, plus every file that follows a held point.
+
+    prune_forks and drop_recopied_forks must leave these in runs/: until a later minute links back to one
+    sibling, no sibling (and nothing continuing from one) may be archived or dropped.
+    """
+    segments = load_segments(Path(root), network)
+    ok = [s for s in segments if s.ok]
+    if not ok:
+        return set()
+    walk = walk_chain(segments)
+    if not walk.chain and not walk.held:
+        first = min(ok, key=lambda s: int(s.first["seq"]))
+        walk = walk_chain(segments, first.first["prev"], int(first.first["seq"]) - 1)
+    if not walk.held:
+        return set()
+    protected = {id(s) for s in walk.held}
+    frontier = list(walk.held)
+    while frontier:
+        cur = frontier.pop()
+        for s in ok:
+            if id(s) not in protected and s.start == cur.next_start:
+                protected.add(id(s))
+                frontier.append(s)
+    return {s.rel for s in ok if id(s) in protected}

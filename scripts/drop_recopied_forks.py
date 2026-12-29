@@ -22,6 +22,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import prune_forks  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from probe.chainpick import undecided_files  # noqa: E402
+
 # First record on a network chain: prev is 64 zeros (see docs/RECORD_FORMAT.md).
 GENESIS = "0" * 64
 
@@ -110,8 +113,12 @@ def plan(root: Path, network: str):
 
     main, unknown = main_chain(root, network)
     candidates = []
+    held = undecided_files(root, network)
     for f in matches:
         rel = f"{f.parent.name}/{f.name}"
+        if f.relative_to(root).as_posix() in held:
+            notes.append(f"{network}: kept {rel}: held by chainpick (undecided siblings)")
+            continue
         if unknown:
             notes.append(f"{network}: kept {rel}: cannot tell recopied fork from main-chain file ({unknown})")
             continue

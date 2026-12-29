@@ -9,8 +9,11 @@ User=nimbus-probe
 Group=nimbus-probe
 WorkingDirectory=/opt/nimbus-probe/repo
 EnvironmentFile=/etc/nimbus-probe/env
-ExecStartPre=/opt/nimbus-probe/repo/server/wait_chrony.sh
+# Non-fatal clock check: logs a warning if chrony is not synced yet, but never blocks or fails startup.
+# The runner starts anyway and records unsynced rounds, which scoring treats as unknown.
+ExecStartPre=-/opt/nimbus-probe/repo/server/wait_chrony.sh
 ExecStart=/opt/nimbus-probe/venv/bin/python -m server.runner
+TimeoutStartSec=150s
 Restart=always
 RestartSec=5
 WatchdogSec=45s

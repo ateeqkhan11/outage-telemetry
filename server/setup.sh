@@ -160,13 +160,17 @@ echo "[7/7] Checking env validation before enabling services..."
 if validate_env; then
   systemctl enable --now nimbus-uploader.service
   echo "Env validated: nimbus-uploader.service enabled and started."
+  # enable --now does not restart an already running service, so a rerun would keep the old code.
+  systemctl restart nimbus-uploader.service
+  echo "nimbus-uploader.service restarted so it runs the installed code."
   PUB_IN_REPO="$REPO_SRC/keys/$NETWORK.pub"
   if [ ! -f "$INSTALL_DIR/repo/server/runner.py" ]; then
     systemctl disable nimbus-probe.service 2>/dev/null || true
     echo "NOTE: nimbus-probe.service left DISABLED because server/runner.py is missing."
   elif [ -f "$PUB_IN_REPO" ] && [ "$(tr -d '[:space:]' < "$PUB_IN_REPO")" = "$PUB_KEY" ]; then
     systemctl enable --now nimbus-probe.service
-    echo "Public key confirmed: keys/$NETWORK.pub matches this VM's key. nimbus-probe.service enabled and started."
+    systemctl restart nimbus-probe.service
+    echo "Public key confirmed: keys/$NETWORK.pub matches this VM's key. nimbus-probe.service enabled and restarted."
   else
     systemctl disable --now nimbus-probe.service 2>/dev/null || true
     echo

@@ -99,6 +99,6 @@ echo "=== ADD THIS LINE TO keys/PROVENANCE.md ==="
 echo "| ${NETWORK} | $(date -u +%Y-%m-%d) | Generated on VM ($(hostname)) via server/setup.sh; private key in /etc/nimbus-probe/signing.key (0600 nimbus-probe) | Rotate annually or on VM rebuild |"
 echo
 echo "Next steps:"
-echo "  1. Fill in real AWS read-only and R2 write-only credentials in $ENV_FILE"
+echo "  1. Fill in real AWS read-only and scoped R2 API credentials in $ENV_FILE"
 echo "  2. Start services: sudo systemctl start nimbus-probe nimbus-uploader"
 echo "  3. Check status:   sudo systemctl status nimbus-probe nimbus-uploader && chronyc tracking"

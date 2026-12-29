@@ -55,8 +55,9 @@ To preserve independence, each company should probe its own AWS test account (re
 ## Step 4: Cloudflare R2 Bucket & Scoped Tokens
 
 1. In Cloudflare Dashboard -> R2 -> Create bucket (e.g. `nimbus-probe-spool`).
-2. Enable **Bucket Lock / Object Lock retention** (or retention rule) on the bucket so a compromised VM cannot overwrite or delete historical minute files.
-3. Create **three separate R2 API tokens** (one each for `gcp`, `oracle-a`, `oracle-b`), write-only / object-write scoped to that server's prefix (`runs/<net>/` and `chains/<net>/`) if supported, plus **one read-only R2 token** for GitHub Actions `scripts/pull_r2.py`.
+2. Enable **Bucket Lock / retention ONLY on the `runs/` prefix**, leaving `chains/` (where `chains/<net>/head.json` is updated) **unlocked** so head updates succeed while historical minute files under `runs/` cannot be overwritten or deleted.
+3. Create **three separate R2 API tokens** (one each for `gcp`, `oracle-a`, `oracle-b`) plus **one Object Read-only R2 token** for GitHub Actions `scripts/pull_r2.py`.
+   - Note: Cloudflare R2 API tokens may only offer **Object Read** or **Object Read & Write** permissions (not write-only). Scope each VM token to the narrowest bucket or prefix scope offered on Cloudflare's R2 token page (e.g. per-bucket or per-prefix if supported), and confirm exact available permissions on Cloudflare's token creation page.
 4. Add the GitHub Actions secrets/vars in `ateeqkhan11/outage-telemetry` (Settings -> Secrets and variables -> Actions):
    - Secrets: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`
    - Variable: `R2_BUCKET`
@@ -71,7 +72,7 @@ On each VM (`gcp`, `oracle-a`, `oracle-b`):
    sudo bash server/setup.sh gcp       # or oracle-a / oracle-b
    ```
 2. Copy the printed **public key** and commit it to `keys/<net>.pub`, and paste the printed provenance row into `keys/PROVENANCE.md` **before** starting the service.
-3. Edit `/etc/nimbus-probe/env` (as root) with that VM's AWS read-only credentials and R2 write-only token.
+3. Edit `/etc/nimbus-probe/env` (as root) with that VM's AWS read-only credentials and scoped R2 API token.
 4. Start and verify the services:
    ```bash
    sudo systemctl start nimbus-probe nimbus-uploader

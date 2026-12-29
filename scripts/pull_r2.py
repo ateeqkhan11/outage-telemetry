@@ -4,8 +4,9 @@
 
 On every pass, lists the remote files for every day inside the retention window (default 14 days,
 `--retention-days` or `PULL_R2_RETENTION_DAYS`) and downloads only the files that are missing locally.
-Files already present locally are not downloaded again (minute files are create-only in R2, so their bytes
-do not change).
+Files already present locally are compared with the size and ETag (or SHA-256) returned by the listing,
+without downloading them again. On a mismatch the network is refused with an ALERT; the local file, head
+and cursor are left unchanged.
 
 A cursor per network (`chains/<net>/pull_cursor.json`) records the oldest day from which every later pass
 must keep listing. After a successful pass it is moved forward to the start of the retention window, so a
@@ -24,6 +25,7 @@ Safety properties:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -66,6 +68,75 @@ def _advance_head_linked(dst: Path, network: str) -> Optional[dict]:
     return None
 
 
+MD5_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+
+
+class PullMismatch(ValueError):
+    pass
+
+
+def _metadata(remote_store, prefix: str) -> Optional[dict]:
+    fn = getattr(remote_store, "list_metadata", None)
+    if callable(fn):
+        return fn(prefix)
+    return None
+
+
+def _mismatch(data: bytes, meta: dict) -> Optional[str]:
+    """Describe a metadata mismatch; None means the available metadata matches."""
+    size = meta.get("size")
+    if size is not None and len(data) != int(size):
+        return f"size local {len(data)} != remote {size}"
+    sha = meta.get("sha256")
+    if sha and hashlib.sha256(data).hexdigest() != str(sha).lower():
+        return "SHA-256 differs"
+    etag = str(meta.get("etag") or "").strip('"')
+    if MD5_RE.match(etag):
+        if hashlib.md5(data).hexdigest() != etag.lower():
+            return "MD5 differs from remote ETag"
+    return None
+
+
+def _has_checksum(meta: dict) -> bool:
+    return bool(meta.get("sha256")) or bool(MD5_RE.match(str(meta.get("etag") or "").strip('"')))
+
+
+def _check_existing(remote_store, dst: Path, key: str, meta: Optional[dict]) -> Optional[str]:
+    local = (dst / key).read_bytes()
+    if meta is not None:
+        problem = _mismatch(local, meta)
+        if problem:
+            return problem
+        if _has_checksum(meta):
+            return None
+    # No usable checksum in the listing: download only this object rather than silently skipping the check.
+    remote = remote_store.get(key)
+    if remote is not None and remote != local:
+        return "remote bytes differ"
+    return None
+
+
+def _refuse(dst: Path, network: str, problems: List[dict]) -> None:
+    for item in problems:
+        print(f"ALERT: pull_r2 {network}: refusing {item['file']}: local copy differs from remote "
+              f"({item['problem']}); local file kept", file=sys.stderr, flush=True)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::error::pull_r2 {network}: {len(problems)} local file(s) differ from remote; "
+              f"network refused", file=sys.stderr, flush=True)
+    path = dst / "chains" / network / "pull_alert.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    marker = {"type": "PULL_MISMATCH_ALERT", "network": network, "active": True, "files": problems}
+    data = json.dumps(marker, sort_keys=True)
+    if not path.exists() or path.read_text() != data:
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(data)
+        tmp.replace(path)
+    raise PullMismatch(
+        "refusing to overwrite or advance: remote bytes differ from existing local copy: "
+        + ", ".join(f"{item['file']} ({item['problem']})" for item in problems)
+    )
+
+
 def pull_network(
     remote_store,
     dst: Path,
@@ -87,21 +158,39 @@ def pull_network(
         except (OSError, ValueError, AttributeError):
             pass
 
+    metadata = _metadata(remote_store, f"runs/{network}/")
+    keys = metadata if metadata is not None else remote_store.list(f"runs/{network}/")
     days_by_remote: Dict[str, List[str]] = {}
-    for key in sorted(remote_store.list(f"runs/{network}/")):
+    for key in sorted(keys):
         parts = key.split("/")
         if len(parts) == 4 and DAY_RE.match(parts[2]) and parts[3].endswith(".jsonl") and parts[2] >= start:
             days_by_remote.setdefault(parts[2], []).append(key)
+
+    # Check every existing file first, so a mismatch refuses this network before copying more files.
+    problems: List[dict] = []
+    for day in sorted(days_by_remote):
+        for key in sorted(days_by_remote[day]):
+            if (dst / key).exists():
+                meta = metadata.get(key) if metadata is not None else None
+                problem = _check_existing(remote_store, dst, key, meta)
+                if problem:
+                    problems.append({"file": key, "problem": problem})
+    if problems:
+        _refuse(dst, network, problems)
 
     copied = 0
     for day in sorted(days_by_remote):
         for key in sorted(days_by_remote[day]):
             out = dst / key
             if out.exists():
-                continue                                       # already local: never downloaded again
+                continue                                       # already local: checked with listing metadata
             data = remote_store.get(key)
             if data is None:
                 continue
+            if metadata is not None:
+                problem = _mismatch(data, metadata.get(key) or {})
+                if problem:
+                    _refuse(dst, network, [{"file": key, "problem": "download: " + problem}])
             out.parent.mkdir(parents=True, exist_ok=True)
             tmp = out.with_suffix(".jsonl.tmp")
             tmp.write_bytes(data)
@@ -110,6 +199,9 @@ def pull_network(
 
     _pull_recovery(remote_store, dst, network, start)
     _advance_head_linked(dst, network)
+    alert_path = dst / "chains" / network / "pull_alert.json"
+    if alert_path.exists():
+        alert_path.unlink()
     cursor_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = cursor_path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps({"from_day": oldest}))
@@ -121,7 +213,10 @@ def _pull_recovery(remote_store, dst: Path, network: str, start: str) -> int:
     """Copy alert markers and files saved after a quarantined break, keeping them outside canonical runs/."""
     copied = 0
     has_alert = False
-    for key in sorted(remote_store.list(f"recovery/{network}/")):
+    problems: List[dict] = []
+    metadata = _metadata(remote_store, f"recovery/{network}/")
+    keys = metadata if metadata is not None else remote_store.list(f"recovery/{network}/")
+    for key in sorted(keys):
         parts = key.split("/")
         if len(parts) != 4 or any(part in ("", ".", "..") for part in parts):
             continue
@@ -134,6 +229,10 @@ def _pull_recovery(remote_store, dst: Path, network: str, start: str) -> int:
             continue
         out = dst / key
         if out.exists():
+            meta = metadata.get(key) if metadata is not None else None
+            problem = _check_existing(remote_store, dst, key, meta)
+            if problem:
+                problems.append({"file": key, "problem": problem})
             continue
         data = remote_store.get(key)
         if data is None:
@@ -143,6 +242,8 @@ def _pull_recovery(remote_store, dst: Path, network: str, start: str) -> int:
         tmp.write_bytes(data)
         tmp.replace(out)
         copied += 1
+    if problems:
+        _refuse(dst, network, problems)
     if has_alert:
         # Mirror the current alert for the dead-man fallback, including removal by an operator.
         key = f"chains/{network}/upload_alert.json"

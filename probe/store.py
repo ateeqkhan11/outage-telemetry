@@ -44,6 +44,14 @@ class LocalStore:
             return []
         return sorted(str(p.relative_to(self.root)) for p in base.rglob("*") if p.is_file() and not p.name.endswith(".tmp"))
 
+    def list_metadata(self, prefix: str) -> dict:
+        import hashlib
+        out = {}
+        for key in self.list(prefix):
+            data = (self.root / key).read_bytes()
+            out[key] = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        return out
+
 
 class R2Store:
     """R2 speaks the S3 API. Needs R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET."""
@@ -86,15 +94,26 @@ class R2Store:
             raise
 
     def list(self, prefix: str) -> List[str]:
-        keys, token = [], None
+        return sorted(self._list_objects(prefix))
+
+    def list_metadata(self, prefix: str) -> dict:
+        """Key -> size and ETag from the same paginated listing; no object downloads."""
+        return {
+            key: {"size": o.get("Size"), "etag": (o.get("ETag") or "").strip('"')}
+            for key, o in self._list_objects(prefix).items()
+        }
+
+    def _list_objects(self, prefix: str) -> dict:
+        objects, token = {}, None
         while True:
             kw = {"Bucket": self.bucket, "Prefix": prefix}
             if token:
                 kw["ContinuationToken"] = token
             r = self.s3.list_objects_v2(**kw)
-            keys += [o["Key"] for o in r.get("Contents", [])]
+            for o in r.get("Contents", []):
+                objects[o["Key"]] = o
             if not r.get("IsTruncated"):
-                return sorted(keys)
+                return objects
             token = r["NextContinuationToken"]
 
 

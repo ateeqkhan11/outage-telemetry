@@ -125,7 +125,7 @@ def test_pull_r2_cursor_recovers_days_older_than_window_after_long_gap(tmp_path)
     assert (dst / "runs/gcp/2026-12-21/0100.jsonl").exists()
 
 
-def test_pull_r2_existing_local_file_is_kept_and_isolates_network_errors(tmp_path):
+def test_pull_r2_refuses_differing_bytes_and_isolates_network_errors(tmp_path):
     remote = LocalStore(tmp_path / "r2")
     dst = tmp_path / "store"
     # oracle-a has a byte mismatch
@@ -141,9 +141,9 @@ def test_pull_r2_existing_local_file_is_kept_and_isolates_network_errors(tmp_pat
     remote.put("runs/gcp/2026-12-29/1100.jsonl", to_jsonl(gcp_recs))
 
     counts, errors = pull_networks(remote, dst, ["oracle-a", "gcp"], now=NOW)
-    # Present locally: not downloaded, so the local copy is kept as is.
+    assert "oracle-a" in errors and "differ" in errors["oracle-a"]
     counts2, errors2 = pull_networks(remote, dst, ["oracle-a"], now=NOW)
-    assert errors2 == {} and counts2["oracle-a"] == 0
+    assert "oracle-a" in errors2 and counts2 == {}
     assert counts["gcp"] == 1
     assert (dst / key_a).read_bytes() == to_jsonl(orig)
     assert (dst / "runs/gcp/2026-12-29/1100.jsonl").exists()
@@ -194,3 +194,128 @@ def test_pull_r2_only_parses_local_files_newer_than_head(tmp_path, monkeypatch):
     monkeypatch.setattr(pr, "load_segments", spy)
     pull_network(remote, dst, "gcp", now=NOW)
     assert parsed == ["runs/gcp/2026-12-29/0000.jsonl"]
+
+
+class FakeS3:
+    """Paginated S3 listing and GET stub; never makes network calls."""
+    def __init__(self):
+        self.objects = {}
+        self.gets = []
+        self.lists = 0
+
+    def list_objects_v2(self, Bucket, Prefix, ContinuationToken=None):
+        import hashlib
+        self.lists += 1
+        keys = sorted(k for k in self.objects if k.startswith(Prefix))
+        offset = int(ContinuationToken or 0)
+        page = keys[offset:offset + 2]
+        result = {
+            "Contents": [
+                {"Key": k, "Size": len(self.objects[k]),
+                 "ETag": '"' + hashlib.md5(self.objects[k]).hexdigest() + '"'}
+                for k in page
+            ],
+            "IsTruncated": offset + 2 < len(keys),
+        }
+        if result["IsTruncated"]:
+            result["NextContinuationToken"] = str(offset + 2)
+        return result
+
+    def get_object(self, Bucket, Key):
+        import io
+        self.gets.append(Key)
+        return {"Body": io.BytesIO(self.objects[Key])}
+
+
+def _r2(fake):
+    from probe.store import R2Store
+    store = R2Store.__new__(R2Store)
+    store.bucket = "test"
+    store.s3 = fake
+    return store
+
+
+@pytest.mark.parametrize("change", ["same_size_local", "different_size_local", "same_size_remote"])
+def test_pull_r2_detects_mismatch_from_listing_without_redownloading(tmp_path, capsys, change):
+    fake = FakeS3()
+    remote = _r2(fake)
+    dst = tmp_path / "store"
+    prev = GENESIS
+    keys = []
+    for i in range(3):
+        recs, prev = _linked_recs("gcp", "2026-12-29", f"110{i}", 1 + 2 * i, 2, prev)
+        key = f"runs/gcp/2026-12-29/110{i}.jsonl"
+        fake.objects[key] = to_jsonl(recs)
+        keys.append(key)
+    assert pull_network(remote, dst, "gcp", now=NOW) == 3
+    head_before = (dst / "chains/gcp/head.json").read_bytes()
+    cursor_before = (dst / "chains/gcp/pull_cursor.json").read_bytes()
+
+    fake.gets.clear()
+    fake.lists = 0
+    assert pull_network(remote, dst, "gcp", now=NOW) == 0
+    assert fake.gets == []
+    assert fake.lists == 3                  # two pages of runs, one recovery listing
+
+    key = keys[1]
+    original = (dst / key).read_bytes()
+    flipped = bytes([original[0] ^ 1]) + original[1:]
+    if change == "same_size_local":
+        (dst / key).write_bytes(flipped)
+    elif change == "different_size_local":
+        (dst / key).write_bytes(original + b" ")
+    else:
+        fake.objects[key] = flipped
+    local_after_change = (dst / key).read_bytes()
+
+    recs, _ = _linked_recs("gcp", "2026-12-29", "1103", 7, 2, prev)
+    new_key = "runs/gcp/2026-12-29/1103.jsonl"
+    fake.objects[new_key] = to_jsonl(recs)
+
+    fake.gets.clear()
+    with pytest.raises(ValueError, match="differ"):
+        pull_network(remote, dst, "gcp", now=datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc))
+    assert fake.gets == []
+    assert f"ALERT: pull_r2 gcp: refusing {key}" in capsys.readouterr().err
+    assert (dst / key).read_bytes() == local_after_change
+    assert not (dst / new_key).exists()
+    assert (dst / "chains/gcp/head.json").read_bytes() == head_before
+    assert (dst / "chains/gcp/pull_cursor.json").read_bytes() == cursor_before
+    alert = json.loads((dst / "chains/gcp/pull_alert.json").read_text())
+    assert alert["active"] is True and alert["files"][0]["file"] == key
+
+    # Once the operator restores matching bytes, the next pass succeeds and clears the alert.
+    (dst / key).write_bytes(original)
+    fake.objects[key] = original
+    assert pull_network(remote, dst, "gcp", now=NOW) == 1
+    assert not (dst / "chains/gcp/pull_alert.json").exists()
+
+
+def test_pull_r2_downloads_only_object_without_comparable_etag(tmp_path):
+    fake = FakeS3()
+    remote = _r2(fake)
+    dst = tmp_path / "store"
+    key = "runs/gcp/2026-12-29/1100.jsonl"
+    recs, _ = _linked_recs("gcp", "2026-12-29", "1100", 1, 2, GENESIS)
+    fake.objects[key] = to_jsonl(recs)
+    pull_network(remote, dst, "gcp", now=NOW)
+
+    real = remote.list_metadata
+
+    def multipart(prefix):
+        meta = real(prefix)
+        for value in meta.values():
+            value["etag"] = "0123456789abcdef0123456789abcdef-2"
+        return meta
+
+    remote.list_metadata = multipart
+    # The class method is used by pull_r2; patch the class for this fallback case.
+    from unittest.mock import patch
+    from probe.store import R2Store
+    fake.gets.clear()
+    with patch.object(R2Store, "list_metadata", lambda self, prefix: multipart(prefix)):
+        assert pull_network(remote, dst, "gcp", now=NOW) == 0
+        assert fake.gets == [key]
+        (dst / key).write_bytes(fake.objects[key][::-1])
+        with pytest.raises(ValueError, match="differ"):
+            pull_network(remote, dst, "gcp", now=NOW)

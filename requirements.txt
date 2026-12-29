@@ -1,2 +1,4 @@
-boto3>=1.34
+# boto3 >= 1.35.2: first release whose botocore supports IfNoneMatch on S3/R2 PutObject (conditional writes),
+# used by the spool uploader's create-only uploads. Verified against the boto3 and botocore CHANGELOG.rst (1.35.2).
+boto3>=1.35.2
 cryptography>=42

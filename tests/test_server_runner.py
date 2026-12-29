@@ -154,3 +154,60 @@ def test_uploader_skips_fresh_files_quarantines_corrupt_prunes_old_and_warns_dis
     )
     assert n2 == 1
     assert json.loads(remote.get("chains/gcp/head.json"))["seq"] == 4
+
+
+def test_server_network_malformed_and_missing_clock_values_are_unusable_and_labelled(tmp_path):
+    from datetime import datetime, timezone
+    from probe.detect import round_counts_with_reasons
+    from probe.status import build
+
+    cfg = {
+        "version": "1-test", "region": "us-east-1", "services": ["s3"],
+        "operators": {"github": "microsoft", "gcp": "google", "oracle-a": "oracle"},
+        "voting_networks": ["github", "gcp"],
+        "operators_required": 2, "recovery_minutes": 3, "waiting_periods_min": [60],
+    }
+    cases = [
+        ("missing_fields", {}),
+        ("string_synced", {"clock_synced": "true", "clock_offset_ms": 0}),
+        ("bool_offset", {"clock_synced": True, "clock_offset_ms": True}),
+        ("float_offset", {"clock_synced": True, "clock_offset_ms": 1.5}),
+        ("string_offset", {"clock_synced": True, "clock_offset_ms": "10"}),
+        ("none_offset", {"clock_synced": True, "clock_offset_ms": None}),
+        ("too_large", {"clock_synced": True, "clock_offset_ms": -1001}),
+        ("unsynced", {"clock_synced": False, "clock_offset_ms": 0}),
+    ]
+    for label, fields in cases:
+        recs = [
+            {"network": "gcp", "minute": "2026-11-03T14:05Z", "at": "2026-11-03T14:05:00.000Z",
+             "target": "us-east-1", "service": "control", "ok": True, **fields},
+            {"network": "gcp", "minute": "2026-11-03T14:05Z", "at": "2026-11-03T14:05:00.000Z",
+             "target": "us-east-1", "service": "s3", "ok": True, **fields},
+        ]
+        counts, _, reasons = round_counts_with_reasons(recs, cfg)
+        assert counts == {}, f"{label} should be unusable"
+        assert "2026-11-03T14:05Z" in reasons and "gcp" in reasons["2026-11-03T14:05Z"], f"{label} must record reason"
+
+    # Readiness must NOT count clock-unusable minutes as covered, and status must label the unknown minute.
+    store = LocalStore(tmp_path)
+    now = datetime(2026, 11, 3, 14, 6, tzinfo=timezone.utc)
+    gh = [
+        {"network": "github", "minute": "2026-11-03T14:05Z", "at": "2026-11-03T14:05:00.000Z",
+         "target": "us-east-1", "service": "control", "ok": True, "kind": "ok", "error": None, "latency_ms": 10, "seq": 1},
+        {"network": "github", "minute": "2026-11-03T14:05Z", "at": "2026-11-03T14:05:00.000Z",
+         "target": "us-east-1", "service": "s3", "ok": True, "kind": "ok", "error": None, "latency_ms": 10, "seq": 2},
+    ]
+    gcp_bad_clock = [
+        {"network": "gcp", "minute": "2026-11-03T14:05Z", "at": "2026-11-03T14:05:00.000Z",
+         "target": "us-east-1", "service": "control", "ok": True, "kind": "ok", "error": None, "latency_ms": 10, "seq": 1,
+         "clock_synced": False, "clock_offset_ms": 0},
+        {"network": "gcp", "minute": "2026-11-03T14:05Z", "at": "2026-11-03T14:05:00.000Z",
+         "target": "us-east-1", "service": "s3", "ok": True, "kind": "ok", "error": None, "latency_ms": 10, "seq": 2,
+         "clock_synced": False, "clock_offset_ms": 0},
+    ]
+    store.put("runs/github/2026-11-03/1405.jsonl", to_jsonl(gh))
+    store.put("runs/gcp/2026-11-03/1405.jsonl", to_jsonl(gcp_bad_clock))
+    s = build(store, str(tmp_path / "keys"), cfg, hours=1, now=now)
+    assert s["overall"] == "unknown"
+    assert s["readiness"]["operators"]["google"]["coverage_pct"] == 0.0
+    assert s["clock_unusable_minutes"]["2026-11-03T14:05Z"]["gcp"] == "clock_unsynced"

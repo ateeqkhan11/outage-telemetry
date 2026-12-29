@@ -15,9 +15,9 @@ import json
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Set
 
-from .networks import is_voting_network, operator_map
+from .networks import is_server_network, is_voting_network, operator_map
 
 FMT = "%Y-%m-%dT%H:%MZ"
 DEFAULT_REGION = "us-east-1"
@@ -34,17 +34,34 @@ def matches_target(record: dict, region: str = DEFAULT_REGION) -> bool:
     return record["target"] == region
 
 
-def round_counts(records: Iterable[dict], cfg: dict, region: Optional[str] = None):
-    """Count checks per minute, network and service: ({minute: {network: {service: [failed, usable]}}}, minutes).
+def clock_reject_reason(network: str, ctl: dict) -> Optional[str]:
+    """Return a non-empty reason string if a round's chrony clock metadata makes it unusable, else None.
 
-    A network's round counts only if its control check in the same round worked; a failure counts only if its kind
-    means the service was down. `minutes` lists every minute in which a counted network sent anything (even a round
-    whose control check failed). Reference networks are skipped. The app stores these counts so it can apply the
-    rules over long periods without re-reading every record.
+    For server networks (gcp, oracle-*), `clock_synced` MUST be strictly `True` and `clock_offset_ms`
+    MUST be a plain int (not bool) with abs(offset) <= 1000. Malformed values are unusable, never an exception.
     """
+    has_clock = ("clock_synced" in ctl) or ("clock_offset_ms" in ctl)
+    if not is_server_network(network) and not has_clock:
+        return None
+    synced = ctl.get("clock_synced")
+    offset = ctl.get("clock_offset_ms")
+    if synced is False:
+        return "clock_unsynced"
+    if synced is not True:
+        return "clock_malformed"
+    if isinstance(offset, bool) or not isinstance(offset, int):
+        return "clock_malformed"
+    if abs(offset) > 1000:
+        return "clock_offset_exceeded"
+    return None
+
+
+def round_counts_with_reasons(records: Iterable[dict], cfg: dict, region: Optional[str] = None):
+    """Like `round_counts`, also returning clock rejection reasons per (minute, network)."""
     fail_kinds = set(cfg.get("fail_kinds", ["server_error", "timeout", "network", "throttled"]))
     counts: Dict[str, Dict[str, Dict[str, List[int]]]] = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: [0, 0])))
     rounds = defaultdict(dict)                                # (minute, network, at) -> {service: record}
+    clock_reasons: Dict[str, Dict[str, Set[str]]] = defaultdict(lambda: defaultdict(set))
     target_region = region or cfg.get("region", DEFAULT_REGION)
     for r in records:
         if not matches_target(r, target_region):
@@ -54,13 +71,12 @@ def round_counts(records: Iterable[dict], cfg: dict, region: Optional[str] = Non
         rounds[(r["minute"], r["network"], r.get("at", r["minute"]))][r["service"]] = r
     for (minute, net, _), res in rounds.items():
         ctl = res.get("control")
-        if ctl is None or not ctl["ok"]:
+        if ctl is None or not ctl.get("ok"):
             continue                                          # the probe itself couldn't reach the outside world
-        if ctl.get("clock_synced") is False:
-            continue                                          # local chrony not synced: round is unusable
-        offset_ms = ctl.get("clock_offset_ms")
-        if offset_ms is not None and abs(offset_ms) > 1000:
-            continue                                          # local clock offset > 1 s: round is unusable
+        reason = clock_reject_reason(net, ctl)
+        if reason is not None:
+            clock_reasons[minute][net].add(reason)
+            continue
         for svc in cfg["services"]:
             r = res.get(svc)
             if r is None:
@@ -71,8 +87,19 @@ def round_counts(records: Iterable[dict], cfg: dict, region: Optional[str] = Non
             c = counts[minute][net][svc]
             c[0] += 0 if r["ok"] else 1
             c[1] += 1
-    return counts, sorted({k[0] for k in rounds})
+    # Keep clock reason only for (minute, net) where the network had zero usable checks due to clock
+    unusable_clock: Dict[str, Dict[str, str]] = {}
+    for minute, nets in clock_reasons.items():
+        for net, reasons in nets.items():
+            if net not in counts.get(minute, {}):
+                unusable_clock.setdefault(minute, {})[net] = ",".join(sorted(reasons))
+    return counts, sorted({k[0] for k in rounds}), unusable_clock
 
+
+def round_counts(records: Iterable[dict], cfg: dict, region: Optional[str] = None):
+    """Count checks per minute, network and service: ({minute: {network: {service: [failed, usable]}}}, minutes)."""
+    counts, minutes, _ = round_counts_with_reasons(records, cfg, region=region)
+    return counts, minutes
 
 def states_from_counts(counts: Dict[str, Dict[str, Dict[str, List[int]]]], minutes: List[str], cfg: dict) -> Dict[str, Dict[str, str]]:
     """{minute: {service: 'down' | 'up' | 'unknown'}} from per-network counts (see round_counts)."""

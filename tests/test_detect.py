@@ -8,7 +8,8 @@ CFG = {**RAW_CFG, "voting_networks": ["github", "azure", "cloudflare", "gcp"]}
 
 
 def recs(network, minute, control=True, **svc):
-    out = [{"network": network, "minute": minute, "service": "control", "ok": control}]
+    clk = {"clock_synced": True, "clock_offset_ms": 0} if (network == "gcp" or network == "oracle" or network.startswith("oracle-")) else {}
+    out = [{"network": network, "minute": minute, "service": "control", "ok": control, **clk}]
     for s in CFG["services"]:
         out.append({"network": network, "minute": minute, "service": s, "ok": svc.get(s, True)})
     return out

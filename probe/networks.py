@@ -62,3 +62,8 @@ def network_role(network: str, cfg: dict) -> str:
 
 def is_voting_network(network: str, cfg: dict) -> bool:
     return network_role(network, cfg) == "voter"
+
+
+def is_server_network(network: str) -> bool:
+    """Return True for always-on VM networks (gcp, oracle, oracle-*) that require chrony clock metadata."""
+    return network == "gcp" or network == "oracle" or network.startswith("oracle-")

@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from .chain import load_public, verify
-from .detect import DEFAULT_REGION, detect, matches_target, minute_states, minute_voters
+from .detect import DEFAULT_REGION, detect, matches_target, minute_states, minute_voters, round_counts_with_reasons
 from .networks import is_voting_network, network_role, operator_of
 from .store import open_store, read_jsonl
 
@@ -117,6 +117,7 @@ def build(store, keys_dir: str, cfg: dict, hours: int = 24, now: Optional[dateti
         }
 
     counted = [r for r in recs if is_voting_network(r["network"], cfg)]
+    usable_counts, _, clock_unusable = round_counts_with_reasons(counted, cfg)
     states = minute_states(counted, cfg)
     voters_by_min = minute_voters(counted, cfg)
     last_min = max(states) if states else None
@@ -124,9 +125,18 @@ def build(store, keys_dir: str, cfg: dict, hours: int = 24, now: Optional[dateti
     shadow_nets = sorted(n for n in nets if network_role(n, cfg) == "shadow")
     operators = sorted({operator_of(n, cfg) for n in voting_nets})
     by_op = defaultdict(set)
-    for r in counted:
-        by_op[operator_of(r["network"], cfg)].add(r["minute"])
+    for m_key, net_map in usable_counts.items():
+        for net, svcs in net_map.items():
+            if svcs:
+                by_op[operator_of(net, cfg)].add(m_key)
+    for op in operators:
+        by_op.setdefault(op, set())
     ready = readiness(by_op, now, cfg)
+    unknown_clock_reasons = {
+        m_key: reasons
+        for m_key, reasons in clock_unusable.items()
+        if m_key in states and any(states[m_key][s] == "unknown" for s in services)
+    }
 
     svc_out = {}
     for svc in services:
@@ -180,6 +190,7 @@ def build(store, keys_dir: str, cfg: dict, hours: int = 24, now: Optional[dateti
         "voting_networks": voting_nets,
         "shadow_networks": shadow_nets,
         "last_minute_voters": voters_by_min.get(last_min, []) if last_min else [],
+        "clock_unusable_minutes": unknown_clock_reasons,
         "shared_target_accounts": sorted({a for a in [networks[n].get("account") for n in voting_nets]
                                           if a and [networks[m].get("account") for m in voting_nets].count(a) > 1}),
         "can_decide": len(operators) >= cfg["operators_required"] and ready["ok"],

@@ -19,7 +19,7 @@ Quorum is counted by **independent company**, never by raw server count:
 
 Oracle Always Free provides two micro VMs. Running two VMs under a single network ID would risk chain forks whenever both VMs write to the same chain head. Instead, each VM has its own network ID (`oracle-a` and `oracle-b`), its own on-server Ed25519 key, and its own hash chain. Both IDs map to company `oracle` in `probe/networks.py` and `trigger_v1_multi_network_draft.json`.
 
-- **Oracle vote rule (decided by Michael, Dec 29, 2026):** Votes are always counted by company, so Oracle is one vote. If `oracle-a` and `oracle-b` disagree on a minute for a service (both have usable checks and one fails while the other is ok), Oracle's company vote for that minute is **unknown**. If only one Oracle server reports, that server decides Oracle's vote. Implemented in `probe/detect.py` (`_oracle_servers_disagree`) before any shadow data exists.
+- **Oracle vote rule (decided by Michael, Dec 29, 2026):** Votes are always counted by company, so Oracle is one vote. Before comparing the servers, drop any Oracle server with fewer than 5 usable calls for that service in that minute; its calls are excluded from Oracle's vote. If `oracle-a` and `oracle-b` each have at least 5 usable calls and disagree (one fails while the other is ok), Oracle's company vote for that minute is **unknown**. If only one Oracle server has at least 5 usable calls, that server decides Oracle's vote. If neither does, Oracle's vote is **unknown**. In a rolling window, each minute is filtered separately. Implemented in `probe/detect.py` before any shadow data exists. GitHub and Cloudflare scoring are unchanged.
 
 Azure is intentionally excluded because GitHub Actions already represents Microsoft.
 

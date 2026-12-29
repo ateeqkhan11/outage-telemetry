@@ -395,8 +395,12 @@ def test_15_oracle_pooling_rule():
 
     def rows(net, ok):
         clk = {"clock_synced": True, "clock_offset_ms": 0}
-        return [{"network": net, "minute": m, "at": m, "service": "control", "ok": True, **clk},
-                {"network": net, "minute": m, "at": m, "service": "s3", "ok": ok, "kind": "ok" if ok else "timeout"}]
+        out = []
+        for k in range(6):                       # six rounds a minute, as the runner writes
+            at = f"2026-12-29T12:00:{k * 10:02d}.000Z"
+            out += [{"network": net, "minute": m, "at": at, "service": "control", "ok": True, **clk},
+                    {"network": net, "minute": m, "at": at, "service": "s3", "ok": ok, "kind": "ok" if ok else "timeout"}]
+        return out
 
     # Only github (ok) and Oracle report. If the disagreeing Oracle vote counted as ok, two companies would
     # report and the minute would be up; as unknown it leaves one reporting company, so the minute is unknown.

@@ -138,8 +138,11 @@ def test_oracle_a_and_oracle_b_pool_into_one_company_when_promoted():
     promoted = dict(multi, voting_networks=["github", "cloudflare", "oracle-a", "oracle-b"],
                     window_minutes=1, window_fail_share=1.0)
     # oracle-a and oracle-b both fail, but cloudflare is healthy -> still only 1 failing company (oracle) -> up.
-    rs = recs("oracle-a", m(0), s3=False) + recs("oracle-b", m(0), s3=False) + recs("cloudflare", m(0))
+    rs = [dict(r, at=f"{m(0)}{k}") for k in range(6)
+          for r in recs("oracle-a", m(0), s3=False) + recs("oracle-b", m(0), s3=False) + recs("cloudflare", m(0))]
     assert minute_states(rs, promoted)[m(0)]["s3"] == "up"
+    from probe.detect import minute_voters
+    assert minute_voters(rs, promoted)[m(0)] == ["cloudflare", "oracle"]
 
 
 def test_default_voting_list_blocks_shadow_and_unknown_without_voting_networks_key():

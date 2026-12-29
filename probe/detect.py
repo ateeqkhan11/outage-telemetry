@@ -21,6 +21,7 @@ from .networks import is_server_network, is_voting_network, operator_map
 
 FMT = "%Y-%m-%dT%H:%MZ"
 DEFAULT_REGION = "us-east-1"
+ORACLE_MIN_USABLE_CALLS = 5          # per Oracle server, service and minute
 
 
 def matches_target(record: dict, region: str = DEFAULT_REGION) -> bool:
@@ -108,12 +109,16 @@ def _server_state(f: int, n: int, share: float) -> str:
 
 
 def _oracle_servers_disagree(by_net, recent, svc: str, share: float) -> bool:
-    """Oracle vote rule (Michael, Dec 29, 2026): if oracle-a and oracle-b both have usable checks for the
-    service and their states differ, Oracle's company vote for that minute is unknown. Oracle is one vote."""
+    """Oracle vote rule (Michael, Dec 29, 2026): if oracle-a and oracle-b both count for the service
+    (at least 5 usable calls in a minute) and their states differ, Oracle's company vote is unknown.
+    Oracle is one vote."""
     states = []
     for net in ("oracle-a", "oracle-b"):
-        f = sum(by_net[m][net][svc][0] for m in recent if net in by_net[m] and svc in by_net[m][net])
-        n = sum(by_net[m][net][svc][1] for m in recent if net in by_net[m] and svc in by_net[m][net])
+        eligible = [by_net[m][net][svc] for m in recent
+                    if net in by_net[m] and svc in by_net[m][net]
+                    and by_net[m][net][svc][1] >= ORACLE_MIN_USABLE_CALLS]
+        f = sum(c[0] for c in eligible)
+        n = sum(c[1] for c in eligible)
         states.append(_server_state(f, n, share))
     return "unusable" not in states and states[0] != states[1]
 
@@ -126,6 +131,9 @@ def states_from_counts(counts: Dict[str, Dict[str, Dict[str, List[int]]]], minut
     for minute, nets in counts.items():
         for net, svcs in nets.items():
             for svc, (f, n) in svcs.items():
+                # Drop Oracle servers with too few usable calls before combining or comparing them.
+                if ops.get(net, net) == "oracle" and n < ORACLE_MIN_USABLE_CALLS:
+                    continue
                 c = by_op[minute][ops.get(net, net)][svc]
                 c[0] += f
                 c[1] += n
@@ -234,6 +242,8 @@ def minute_voters(records: Iterable[dict], cfg: dict, region: Optional[str] = No
     ops = operator_map(cfg)
     out: Dict[str, List[str]] = {}
     for m in minutes:
-        voters = sorted({ops.get(net, net) for net in counts.get(m, {}) if counts[m][net]})
+        voters = sorted({ops.get(net, net) for net in counts.get(m, {}) if counts[m][net]
+                     and (ops.get(net, net) != "oracle"
+                          or any(n >= ORACLE_MIN_USABLE_CALLS for _, n in counts[m][net].values()))})
         out[m] = voters
     return out

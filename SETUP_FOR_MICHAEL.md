@@ -35,8 +35,8 @@ Most automation is on the `mike_multi_network` branch (including `server/runner.
    - **NEVER pick `us-ashburn-1`** (same metro area as AWS `us-east-1`).
 3. **Idle reclamation decision (Pay As You Go upgrade):**
    - Oracle reclaims Always Free instances that stay under 20% CPU and network utilization for 7 days, which a light probe will trigger.
-   - **Decision for you:** Consider upgrading the account to **Pay As You Go** (Oracle places a temporary ~$100 authorization hold on your card at upgrade; **check Oracle's current docs** to confirm whether PAYG still exempts Always Free instances from idle reclamation and whether Always Free shapes remain $0). Immediately set a **$1/month budget alert** and compartment quota/spending limit.
-   - If you skip PAYG, expect to rebuild the VMs whenever Oracle reclaims them.
+   - **Decided (Michael, Dec 29, 2026):** upgrade the Oracle account to **Pay As You Go before shadow mode starts** (Oracle places a temporary ~$100 authorization hold on your card at upgrade). Whether PAYG exempts Always Free instances from idle reclamation, and whether Always Free shapes remain $0, **still has to be confirmed on Oracle's own page**. Immediately set a **$1/month budget alert** and compartment quota/spending limit.
+   - Do not start the Oracle shadow period until the PAYG upgrade is done.
 4. **Create TWO VMs in DIFFERENT Fault Domains:**
    - **VM 1 (`oracle-a`):** Compute -> Instances -> Create instance -> Ubuntu 24.04 -> Shape `VM.Standard.E2.1.Micro` (AMD — skip Arm A1 due to capacity errors) -> **Fault Domain 1**. Paste `server/cloud-init-oracle.yaml` (keeping `oracle-a`).
    - **VM 2 (`oracle-b`):** Same shape `VM.Standard.E2.1.Micro` -> **Fault Domain 2**. Paste `server/cloud-init-oracle.yaml` with the final line changed from `oracle-a` to `oracle-b`.

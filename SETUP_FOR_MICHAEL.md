@@ -1,0 +1,81 @@
+# Setup Steps for Michael (Human-Required Actions Only)
+
+Everything that could be automated in code is already on the `mike_multi_network` branch. The steps below require your credit card, ID verification, cloud console access, or founder approval.
+
+**Recommended order:**
+1. Confirm Ateeq's live deploy of `nimbus-app` (`3f067f9`) and start the `us-east-1` clean-data clock first.
+2. Complete the `nimbus-app` `mike_region_filter` branch on your Mac before enabling any region beyond `us-east-1`.
+3. Provision GCP and Oracle VMs in **shadow mode** (`PROBE_REGIONS=us-east-1`).
+
+---
+
+## Step 1: Google Cloud Account & `gcp` VM
+
+1. Sign up at [cloud.google.com](https://cloud.google.com) with your credit card and create a project (e.g. `nimbusindex-probe`).
+2. **Set a $1/month budget alert first:** Billing -> Budgets & alerts -> Create budget -> $1/month, email alerts at 50%, 90%, 100%.
+3. **Create the VM:** Compute Engine -> VM instances -> Create instance:
+   - **Name:** `nimbus-probe-gcp`
+   - **Region / Zone:** `us-central1` (Iowa — never `us-west1`, which is in Oregon near AWS `us-west-2`).
+   - **Machine type:** `e2-micro` (Always Free eligible).
+   - **Boot disk:** Ubuntu 24.04 LTS, **Standard persistent disk** (30 GB max for Always Free — do **not** use the default Balanced persistent disk).
+   - **Networking -> Network Service Tier:** **Standard** tier (do **not** use Premium tier; Standard keeps egress within the free allowance and exits Google's network closer to the VM).
+   - **External IP:** Check your first bill after 24–48 hours to confirm whether Google bills ~$3.65/month for the ephemeral external IPv4.
+   - **Startup / Cloud-init:** Paste `server/cloud-init-gcp.yaml` into Metadata -> `user-data` (or SSH in and run `server/setup.sh gcp` manually after cloning).
+4. **Day-1 egress check:** After 24 hours of probing, check Billing -> Reports / Network egress for `nimbus-probe-gcp` and confirm monthly projected egress stays under the free allowance (~1 GB/month expected for `us-east-1`).
+
+---
+
+## Step 2: Oracle Cloud Account & `oracle-a` / `oracle-b` VMs
+
+1. Sign up at [cloud.oracle.com](https://cloud.oracle.com) with your card and ID.
+2. **Choose your Home Region carefully (PERMANENT — cannot be changed later):**
+   - Pick **`us-phoenix-1`** or **`us-sanjose-1`**.
+   - **NEVER pick `us-ashburn-1`** (same metro area as AWS `us-east-1`).
+3. **Idle reclamation decision (Pay As You Go upgrade):**
+   - Oracle reclaims Always Free instances that stay under 20% CPU and network utilization for 7 days, which a light probe will trigger.
+   - **Decision for you:** Upgrade the account to **Pay As You Go** (Oracle states Always Free shapes remain $0, places a temporary ~$100 authorization hold on your card at upgrade, and exempts Always Free instances from idle reclamation). Immediately set a **$1/month budget alert** and compartment quota/spending limit.
+   - If you skip PAYG, expect to rebuild the VMs whenever Oracle reclaims them.
+4. **Create TWO VMs in DIFFERENT Fault Domains:**
+   - **VM 1 (`oracle-a`):** Compute -> Instances -> Create instance -> Ubuntu 24.04 -> Shape `VM.Standard.E2.1.Micro` (AMD — skip Arm A1 due to capacity errors) -> **Fault Domain 1**. Paste `server/cloud-init-oracle.yaml` (keeping `oracle-a`).
+   - **VM 2 (`oracle-b`):** Same shape `VM.Standard.E2.1.Micro` -> **Fault Domain 2**. Paste `server/cloud-init-oracle.yaml` with the final line changed from `oracle-a` to `oracle-b`.
+
+---
+
+## Step 3: AWS Read-Only Test Credentials (One Account per Company)
+
+To preserve independence, each company should probe its own AWS test account (read-only, limited to the 4 test resources in `us-east-1`):
+1. Create (or reuse via AWS Organizations) one AWS test account for Google (`gcp`) and one for Oracle (`oracle-a` + `oracle-b`).
+2. Run `infra/aws/setup.sh` / `infra/aws/targets.sh` in each test account (or attach `infra/aws/probe-policy.json` to a scoped read-only IAM user).
+   - On GCP, you can optionally configure AWS IAM OIDC Workload Identity Federation later to eliminate static keys.
+   - On Oracle, use a narrowly scoped IAM access key and set a calendar reminder to rotate it every 90 days.
+3. **Do NOT run `infra/aws/regions_targets.sh` yet** — keep `us-west-2` and `eu-west-1` off until `nimbus-app` filters by `target` and `us-east-1` finishes its clean-data weeks.
+
+---
+
+## Step 4: Cloudflare R2 Bucket & Scoped Tokens
+
+1. In Cloudflare Dashboard -> R2 -> Create bucket (e.g. `nimbus-probe-spool`).
+2. Enable **Bucket Lock / Object Lock retention** (or retention rule) on the bucket so a compromised VM cannot overwrite or delete historical minute files.
+3. Create **three separate R2 API tokens** (one each for `gcp`, `oracle-a`, `oracle-b`), write-only / object-write scoped to that server's prefix (`runs/<net>/` and `chains/<net>/`) if supported, plus **one read-only R2 token** for GitHub Actions `scripts/pull_r2.py`.
+4. Add the GitHub Actions secrets/vars in `ateeqkhan11/outage-telemetry` (Settings -> Secrets and variables -> Actions):
+   - Secrets: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`
+   - Variable: `R2_BUCKET`
+
+---
+
+## Step 5: Configure Each VM & Commit Public Keys
+
+On each VM (`gcp`, `oracle-a`, `oracle-b`):
+1. If you didn't use cloud-init, SSH in, clone the repo, and run:
+   ```bash
+   sudo bash server/setup.sh gcp       # or oracle-a / oracle-b
+   ```
+2. Copy the printed **public key** and commit it to `keys/<net>.pub`, and paste the printed provenance row into `keys/PROVENANCE.md` **before** starting the service.
+3. Edit `/etc/nimbus-probe/env` (as root) with that VM's AWS read-only credentials and R2 write-only token.
+4. Start and verify the services:
+   ```bash
+   sudo systemctl start nimbus-probe nimbus-uploader
+   sudo systemctl status nimbus-probe nimbus-uploader
+   chronyc tracking
+   ```
+5. Confirm minute files appear in R2 and are pulled into the `data` branch by GitHub Actions in **shadow mode**.

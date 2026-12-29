@@ -109,3 +109,13 @@ def test_run_multi_region_keeps_single_chain_and_signed_targets(tmp_path):
     assert all(r["ok"] for r in by_target["us-east-1"] if r["service"] == "s3")
     assert all(not r["ok"] for r in by_target["us-west-2"] if r["service"] == "s3")
     assert all(r["ok"] for r in by_target["eu-west-1"] if r["service"] == "s3")
+
+
+def test_load_signing_key_supports_key_file_and_env(tmp_path):
+    from probe.run import load_signing_key
+    seed = base64.b64encode(bytes(range(32))).decode()
+    kf = tmp_path / "signing.key"
+    kf.write_text(seed + "\n")
+    k_from_file = load_signing_key({"PROBE_SIGNING_KEY_FILE": str(kf)})
+    k_from_env = load_signing_key({"PROBE_SIGNING_KEY": seed})
+    assert public_b64(k_from_file) == public_b64(k_from_env) == public_b64(KEY)

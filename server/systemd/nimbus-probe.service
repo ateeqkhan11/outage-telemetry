@@ -1,5 +1,5 @@
 [Unit]
-Description=NimbusIndex Always-On Probe Runner
+Description=NimbusIndex Always-On Probe Runner (disabled until server/runner.py is approved and added)
 After=network-online.target chrony.service
 Wants=network-online.target chrony.service
 
@@ -9,14 +9,19 @@ User=nimbus-probe
 Group=nimbus-probe
 WorkingDirectory=/opt/nimbus-probe/repo
 EnvironmentFile=/etc/nimbus-probe/env
+ExecStartPre=/opt/nimbus-probe/repo/server/wait_chrony.sh
 ExecStart=/opt/nimbus-probe/venv/bin/python -m server.runner
 Restart=always
 RestartSec=5
 WatchdogSec=45s
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
 ProtectSystem=strict
 ReadWritePaths=/var/lib/nimbus-probe
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
 
 [Install]
 WantedBy=multi-user.target

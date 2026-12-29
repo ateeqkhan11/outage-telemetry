@@ -16,7 +16,8 @@ import platform
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from typing import Callable, Dict, List, Optional
+from pathlib import Path
+from typing import Callable, Dict, List, Mapping, Optional
 
 from . import checks as chk
 from .chain import GENESIS, load_private, seal
@@ -112,6 +113,20 @@ def run_minutes(network: str, minutes: int, store, key, checks: List[chk.Check],
     return written
 
 
+def load_signing_key(env: Mapping[str, str] = os.environ):
+    """Load the Ed25519 private key from PROBE_SIGNING_KEY_FILE (preferred on VMs) or PROBE_SIGNING_KEY."""
+    key_file = env.get("PROBE_SIGNING_KEY_FILE", "").strip()
+    if key_file:
+        p = Path(key_file)
+        if not p.is_file():
+            raise SystemExit(f"PROBE_SIGNING_KEY_FILE does not exist: {key_file}")
+        return load_private(p.read_text(encoding="utf-8").strip())
+    seed = env.get("PROBE_SIGNING_KEY", "").strip()
+    if not seed:
+        raise SystemExit("Set PROBE_SIGNING_KEY_FILE or PROBE_SIGNING_KEY (make one with: python scripts/genkey.py --network NAME)")
+    return load_private(seed)
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--network", required=True, help="probe network name: github, azure, cloudflare, gcp, oracle-a, oracle-b, local")
@@ -122,19 +137,17 @@ def main(argv: Optional[List[str]] = None) -> None:
                     help="checks per service per minute, evenly spaced (default 6, every 10 seconds)")
     ap.add_argument("--regions", help="comma-separated AWS regions to probe (default PROBE_REGIONS env or us-east-1)")
     a = ap.parse_args(argv)
-    seed = os.environ.get("PROBE_SIGNING_KEY")
-    if not seed:
-        raise SystemExit("PROBE_SIGNING_KEY is not set (make one with: python scripts/genkey.py --network NAME)")
     env = dict(os.environ)
+    key = load_signing_key(env)
     if a.regions:
         env["PROBE_REGIONS"] = a.regions
     regions = chk.probe_regions(env)
     if regions == [chk.TARGET_REGION]:
-        run_minutes(a.network, a.minutes, open_store(a.local), load_private(seed), chk.aws_checks(env),
+        run_minutes(a.network, a.minutes, open_store(a.local), key, chk.aws_checks(env),
                     chk.control_check(env), wait=not a.no_wait, rounds=max(1, a.rounds))
     else:
         by_reg = {reg: chk.aws_checks(env, region=reg) for reg in regions}
-        run_minutes(a.network, a.minutes, open_store(a.local), load_private(seed), [],
+        run_minutes(a.network, a.minutes, open_store(a.local), key, [],
                     chk.control_check(env), wait=not a.no_wait, rounds=max(1, a.rounds),
                     regions=regions, checks_by_region=by_reg)
 

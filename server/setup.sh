@@ -4,7 +4,8 @@
 #   sudo bash server/setup.sh <network-id>    # e.g. gcp, oracle-a, or oracle-b
 #
 # Generates the Ed25519 signing key ON THIS SERVER so the private key never leaves the VM.
-# Prints the public key and the provenance snippet to commit to keys/<network>.pub and keys/PROVENANCE.md.
+# Does NOT enable services until /etc/nimbus-probe/env passes validation, and leaves
+# nimbus-probe.service disabled until server/runner.py is approved and present.
 set -euo pipefail
 
 NETWORK="${1:-}"
@@ -20,17 +21,28 @@ CONF_DIR="/etc/nimbus-probe"
 KEY_FILE="$CONF_DIR/signing.key"
 ENV_FILE="$CONF_DIR/env"
 
-echo "[1/7] Installing system packages (python3, venv, chrony)..."
+echo "[1/7] Installing system packages (python3, venv, chrony, rsync)..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq python3 python3-venv chrony ca-certificates
+apt-get install -y -qq python3 python3-venv chrony rsync ca-certificates
 
-echo "[2/7] Configuring chrony (provider NTP + 2 independent public pools, no AWS dependencies)..."
-cat >/etc/chrony/conf.d/nimbus-probe.conf <<'EOF'
-# Public independent NTP pools (kept alongside the cloud provider's local time source)
-pool pool.ntp.org iburst maxsources 2
-pool time.cloudflare.com iburst maxsources 2
-EOF
+echo "[2/7] Configuring chrony (provider NTP for $NETWORK + 2 independent public pools, no AWS dependencies)..."
+PROVIDER_NTP=""
+case "$NETWORK" in
+  gcp)
+    PROVIDER_NTP="server metadata.google.internal iburst prefer"
+    ;;
+  oracle|oracle-*)
+    PROVIDER_NTP="server 169.254.169.254 iburst prefer"
+    ;;
+esac
+{
+  if [ -n "$PROVIDER_NTP" ]; then
+    echo "$PROVIDER_NTP"
+  fi
+  echo "pool pool.ntp.org iburst maxsources 2"
+  echo "pool time.cloudflare.com iburst maxsources 2"
+} >/etc/chrony/conf.d/nimbus-probe.conf
 systemctl enable --now chrony
 systemctl restart chrony || true
 
@@ -40,11 +52,11 @@ if ! id -u nimbus-probe >/dev/null 2>&1; then
 fi
 install -d -o nimbus-probe -g nimbus-probe -m 0750 "$SPOOL_DIR"
 install -d -o root -g nimbus-probe -m 0750 "$CONF_DIR"
-install -d -o root -g root -m 0755 "$INSTALL_DIR"
+install -d -o root -g root -m 0755 "$INSTALL_DIR/repo"
 
-echo "[4/7] Installing repository and Python virtualenv..."
-rm -rf "$INSTALL_DIR/repo"
-cp -a "$REPO_SRC" "$INSTALL_DIR/repo"
+echo "[4/7] Installing repository (rsync --exclude .git) and Python virtualenv..."
+rsync -a --delete --exclude '.git' "$REPO_SRC/" "$INSTALL_DIR/repo/"
+chmod +x "$INSTALL_DIR/repo/server/wait_chrony.sh"
 python3 -m venv "$INSTALL_DIR/venv"
 "$INSTALL_DIR/venv/bin/pip" install -q --upgrade pip
 "$INSTALL_DIR/venv/bin/pip" install -q -r "$INSTALL_DIR/repo/requirements.txt"
@@ -69,8 +81,9 @@ PY
   chmod 0600 "$KEY_FILE"
 else
   PUB_KEY="$("$INSTALL_DIR/venv/bin/python" - <<'PY' "$KEY_FILE"
-import base64, sys
+import sys
 from pathlib import Path
+sys.path.insert(0, "/opt/nimbus-probe/repo")
 from probe.chain import load_private, public_b64
 k = load_private(Path(sys.argv[1]).read_text().strip())
 print(public_b64(k))
@@ -78,7 +91,7 @@ PY
 )"
 fi
 
-echo "[6/7] Installing /etc/nimbus-probe/env template and systemd units..."
+echo "[6/7] Installing /etc/nimbus-probe/env template and hardened systemd units..."
 cp "$INSTALL_DIR/repo/server/env.example" "$CONF_DIR/env.example"
 if [ ! -f "$ENV_FILE" ]; then
   sed "s/^PROBE_NETWORK=.*/PROBE_NETWORK=$NETWORK/" "$INSTALL_DIR/repo/server/env.example" > "$ENV_FILE"
@@ -88,17 +101,39 @@ fi
 cp "$INSTALL_DIR/repo/server/systemd/nimbus-probe.service" /etc/systemd/system/nimbus-probe.service
 cp "$INSTALL_DIR/repo/server/systemd/nimbus-uploader.service" /etc/systemd/system/nimbus-uploader.service
 systemctl daemon-reload
-systemctl enable nimbus-probe.service nimbus-uploader.service
 
-echo "[7/7] Setup complete."
+validate_env() {
+  if grep -q "REPLACE_" "$ENV_FILE"; then
+    return 1
+  fi
+  for var in PROBE_NETWORK PROBE_SIGNING_KEY_FILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY PROBE_BUCKET R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET; do
+    if ! grep -Eq "^[[:space:]]*${var}=.+" "$ENV_FILE"; then
+      return 1
+    fi
+  done
+  [ -f "$KEY_FILE" ]
+}
+
+echo "[7/7] Checking env validation before enabling services..."
+if validate_env; then
+  systemctl enable nimbus-uploader.service
+  echo "Env validated: nimbus-uploader.service enabled."
+  if [ -f "$INSTALL_DIR/repo/server/runner.py" ]; then
+    echo "NOTE: server/runner.py is present; enable nimbus-probe.service explicitly once public key is committed:"
+    echo "  sudo systemctl enable --now nimbus-probe.service nimbus-uploader.service"
+  else
+    systemctl disable nimbus-probe.service 2>/dev/null || true
+    echo "NOTE: nimbus-probe.service left DISABLED because server/runner.py is pending approval."
+  fi
+else
+  systemctl disable nimbus-probe.service nimbus-uploader.service 2>/dev/null || true
+  echo "Services NOT enabled: $ENV_FILE still has placeholder or missing values."
+  echo "Fill in real credentials in $ENV_FILE, then re-run: sudo bash server/setup.sh $NETWORK"
+fi
+
 echo
 echo "=== COMMIT THIS PUBLIC KEY TO keys/${NETWORK}.pub ==="
 echo "$PUB_KEY"
 echo
 echo "=== ADD THIS LINE TO keys/PROVENANCE.md ==="
 echo "| ${NETWORK} | $(date -u +%Y-%m-%d) | Generated on VM ($(hostname)) via server/setup.sh; private key in /etc/nimbus-probe/signing.key (0600 nimbus-probe) | Rotate annually or on VM rebuild |"
-echo
-echo "Next steps:"
-echo "  1. Fill in real AWS read-only and scoped R2 API credentials in $ENV_FILE"
-echo "  2. Start services: sudo systemctl start nimbus-probe nimbus-uploader"
-echo "  3. Check status:   sudo systemctl status nimbus-probe nimbus-uploader && chronyc tracking"

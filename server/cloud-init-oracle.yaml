@@ -1,11 +1,11 @@
 #cloud-config
 # Cloud-init user-data for Oracle Cloud Always Free VM.Standard.E2.1.Micro (us-phoenix-1 or us-sanjose-1).
-# Deploy TWO instances in DIFFERENT fault domains: set the network argument below to "oracle-a" on VM 1
-# and "oracle-b" on VM 2 so each VM has its own key and chain (both map to company "oracle").
-# Non-AWS DNS and scheduling; chrony uses Oracle's local NTP (169.254.169.254) plus two public pools.
+# Deploy TWO instances in DIFFERENT fault domains: set NETWORK="oracle-a" on VM 1 and "oracle-b" on VM 2.
+# IMPORTANT: Replace REPO_REF below with a pinned commit SHA or branch name before launching (never main).
 package_update: true
 packages:
   - git
+  - rsync
   - python3
   - python3-venv
   - chrony
@@ -24,10 +24,29 @@ write_files:
       server 169.254.169.254 iburst prefer
       pool pool.ntp.org iburst maxsources 2
       pool time.cloudflare.com iburst maxsources 2
+  - path: /usr/local/sbin/nimbus-bootstrap.sh
+    permissions: "0755"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      NETWORK="${NETWORK:-oracle-a}"  # Change to oracle-b on VM 2 (different fault domain)
+      REPO_URL="${REPO_URL:-https://github.com/mwirtz946/outage-telemetry.git}"
+      REPO_REF="${REPO_REF:-REPLACE_WITH_PINNED_COMMIT_OR_BRANCH}"
+      if [ "$REPO_REF" = "main" ] || [ "$REPO_REF" = "REPLACE_WITH_PINNED_COMMIT_OR_BRANCH" ]; then
+        echo "ERROR: Set REPO_REF to a pinned commit SHA or review branch (never main)." >&2
+        exit 1
+      fi
+      rm -rf /opt/nimbus-src
+      git clone --no-checkout "$REPO_URL" /opt/nimbus-src
+      git -C /opt/nimbus-src fetch --depth 1 origin "$REPO_REF"
+      git -C /opt/nimbus-src checkout FETCH_HEAD
+      if [ ! -f /opt/nimbus-src/server/setup.sh ]; then
+        echo "ERROR: /opt/nimbus-src/server/setup.sh is missing at ref $REPO_REF" >&2
+        exit 1
+      fi
+      bash /opt/nimbus-src/server/setup.sh "$NETWORK"
 
 runcmd:
   - systemctl restart systemd-resolved || true
   - systemctl enable --now chrony
-  - git clone --single-branch --branch main https://github.com/ateeqkhan11/outage-telemetry.git /opt/nimbus-src
-  # Change "oracle-a" to "oracle-b" on the second Oracle VM (in a different fault domain):
-  - bash /opt/nimbus-src/server/setup.sh oracle-a
+  - /usr/local/sbin/nimbus-bootstrap.sh

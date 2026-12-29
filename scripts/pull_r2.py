@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
 from probe.chain import GENESIS
+from probe.chainpick import load_segments, walk_chain
 from probe.store import R2Store
 
 REQUIRED_R2_ENV = ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET")
@@ -58,58 +59,25 @@ def _save_state(dst: Path, network: str, state: dict) -> None:
 
 
 def _advance_head_linked(dst: Path, network: str) -> Optional[dict]:
-    """Walk canonical (non-fork) minute files forward from the current head (or GENESIS).
+    """Advance head.json along the canonical chain chosen by probe.chainpick (links, not file names).
 
-    Only advances along records that form an unbroken `prev` + `seq` link from the current head
-    (or GENESIS when no local head exists). Fork files (e.g. 1159-101.jsonl) are never eligible.
+    Suffixed files (e.g. 1200-5.jsonl) can be the real continuation and are treated like HHMM.jsonl.
+    Undecided siblings are held; forks and disconnected files never become the head.
     """
     head_path = dst / "chains" / network / "head.json"
     if head_path.exists():
         cur = json.loads(head_path.read_text())
-        cur_seq, cur_hash, cur_at = int(cur["seq"]), cur["hash"], cur.get("at")
+        start_seq, start_hash = int(cur["seq"]), cur["hash"]
     else:
-        cur_seq, cur_hash, cur_at = 0, GENESIS, None
-
-    runs_root = dst / "runs" / network
-    if not runs_root.exists():
-        return None
-
-    # Index canonical minute files by (first_prev, first_seq) after verifying internal continuity.
-    by_link: Dict[Tuple[str, int], Tuple[int, str, str]] = {}
-    for f in sorted(runs_root.glob("*/*.jsonl")):
-        if is_fork_filename(f.name):
-            continue
-        lines = [ln for ln in f.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        if not lines:
-            continue
-        try:
-            recs = [json.loads(ln) for ln in lines]
-        except json.JSONDecodeError:
-            continue
-        valid = True
-        for i in range(1, len(recs)):
-            if recs[i].get("prev") != recs[i - 1].get("hash") or recs[i].get("seq") != recs[i - 1].get("seq", -1) + 1:
-                valid = False
-                break
-        if not valid:
-            continue
-        first, last = recs[0], recs[-1]
-        link = (first.get("prev"), first.get("seq"))
-        if link not in by_link:
-            by_link[link] = (int(last["seq"]), last["hash"], first.get("at"))
-
-    start_seq = cur_seq
-    while (cur_hash, cur_seq + 1) in by_link:
-        next_seq, next_hash, next_at = by_link[(cur_hash, cur_seq + 1)]
-        cur_seq, cur_hash, cur_at = next_seq, next_hash, next_at
-
-    if cur_seq > start_seq:
-        new_head = {"seq": cur_seq, "hash": cur_hash, "at": cur_at}
+        start_seq, start_hash = 0, GENESIS
+    segments = load_segments(dst, network)
+    walk = walk_chain(segments, start_hash, start_seq)
+    if walk.chain and walk.tip["seq"] > start_seq:
         head_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = head_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(new_head))
+        tmp.write_text(json.dumps(walk.tip))
         tmp.replace(head_path)
-        return new_head
+        return walk.tip
     return None
 
 

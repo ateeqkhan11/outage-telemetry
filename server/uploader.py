@@ -28,6 +28,8 @@ import time
 from pathlib import Path
 from typing import Callable, List, Optional, Set, Tuple
 
+from probe.chain import GENESIS
+from probe.chainpick import load_segments, walk_chain
 from probe.store import R2Store
 
 MIN_FILE_AGE_S = 5.0
@@ -80,47 +82,6 @@ def _read_json(path: Path) -> Optional[dict]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _validate_minute_file(data: bytes, expected_prev: Optional[dict]) -> Tuple[Optional[dict], Optional[str]]:
-    """Validate JSON lines and chain continuity. Returns (top_head_dict, error_reason)."""
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError as e:
-        return None, f"invalid UTF-8: {e}"
-    lines = [ln for ln in text.splitlines() if ln.strip()]
-    if not lines:
-        return None, "empty file"
-    recs: List[dict] = []
-    for idx, ln in enumerate(lines):
-        try:
-            r = json.loads(ln)
-        except json.JSONDecodeError as e:
-            return None, f"line {idx + 1} invalid JSON: {e}"
-        if not isinstance(r, dict):
-            return None, f"line {idx + 1} is not a JSON object"
-        for field in ("seq", "hash", "prev", "at"):
-            if field not in r:
-                return None, f"line {idx + 1} missing required field {field!r}"
-        if not isinstance(r["seq"], int):
-            return None, f"line {idx + 1} seq is not an integer"
-        recs.append(r)
-
-    for i in range(1, len(recs)):
-        if recs[i]["prev"] != recs[i - 1]["hash"]:
-            return None, f"broken internal prev link at seq {recs[i]['seq']}"
-        if recs[i]["seq"] != recs[i - 1]["seq"] + 1:
-            return None, f"non-sequential seq {recs[i - 1]['seq']} -> {recs[i]['seq']}"
-
-    first, last = recs[0], recs[-1]
-    if expected_prev is not None:
-        if first["prev"] != expected_prev["hash"] or first["seq"] != expected_prev["seq"] + 1:
-            return None, (
-                f"chain discontinuity: expected prev={expected_prev['hash'][:12]} seq={expected_prev['seq'] + 1}, "
-                f"got prev={str(first['prev'])[:12]} seq={first['seq']}"
-            )
-
-    return {"seq": last["seq"], "hash": last["hash"], "at": first["at"]}, None
-
-
 def _quarantine(spool_dir: Path, network: str, file_path: Path, reason: str) -> Path:
     q_dir = spool_dir / "quarantine" / network / file_path.parent.name
     q_dir.mkdir(parents=True, exist_ok=True)
@@ -164,6 +125,15 @@ def prune_old_uploaded(
     return removed
 
 
+def _confirmed_from_ledger(spool_dir: Path, network: str, done: Set[str]) -> Optional[dict]:
+    """Tip of the canonical chain among the files the ledger says were uploaded (used when the state file is missing)."""
+    segs = [s for s in load_segments(spool_dir, network) if s.rel in done]
+    if not segs:
+        return None
+    walk = walk_chain(segs)
+    return walk.tip if walk.chain else None
+
+
 def drain_once(
     network: str,
     spool_dir: Path,
@@ -174,7 +144,7 @@ def drain_once(
     prune_age_s: float = PRUNE_AGE_S,
     disk_usage_fn=shutil.disk_usage,
 ) -> int:
-    """Upload all ready pending minute files for `network` in order; return count uploaded."""
+    """Upload pending minute files for `network` in canonical chain order; return count uploaded."""
     spool_dir = Path(spool_dir)
     spool_dir.mkdir(parents=True, exist_ok=True)
     now = now_fn()
@@ -186,41 +156,56 @@ def drain_once(
 
     done = _load_uploaded(ledger)
     confirmed_top = _read_json(top_state_path)
+    if confirmed_top is None:
+        confirmed_top = _confirmed_from_ledger(spool_dir, network, done)
     written_head = _read_json(written_head_path) or {"seq": 0}
 
-    runs_root = spool_dir / "runs" / network
+    segments = load_segments(spool_dir, network)
+    by_rel = {s.rel: s for s in segments}
     uploaded = 0
+    quarantined: Set[str] = set()
 
-    if runs_root.exists():
-        for f in sorted(runs_root.glob("*/*.jsonl")):
-            rel = f.relative_to(spool_dir).as_posix()
-            if rel in done:
+    # Corrupt files (bad JSON / structure) are quarantined wherever they sit; they carry no usable links.
+    for s in segments:
+        if s.ok or s.rel in done:
+            continue
+        try:
+            if now - s.path.stat().st_mtime < min_age_s:
                 continue
-            try:
-                mtime = f.stat().st_mtime
-            except FileNotFoundError:
-                continue
-            if now - mtime < min_age_s:
-                continue  # file may still be in flux; retry on next pass
+        except FileNotFoundError:
+            continue
+        _quarantine(spool_dir, network, s.path, s.error or "corrupt")
+        quarantined.add(s.rel)
 
-            data = f.read_bytes()
-            candidate_top, err = _validate_minute_file(data, confirmed_top)
-            if err is not None:
-                _quarantine(spool_dir, network, f, err)
-                continue
+    start_hash = confirmed_top["hash"] if confirmed_top else GENESIS
+    start_seq = int(confirmed_top["seq"]) if confirmed_top else 0
+    walk = walk_chain([s for s in segments if s.rel not in quarantined], start_hash, start_seq)
+    if walk.held:
+        print(f"{network}: holding undecided sibling files {[s.rel for s in walk.held]} until a later minute links back",
+              flush=True)
 
-            if hasattr(remote_store, "put_if_absent"):
-                remote_store.put_if_absent(rel, data)
-            else:
-                remote_store.put(rel, data)
+    for seg in walk.chain:
+        if seg.rel in done:
+            continue
+        try:
+            mtime = seg.path.stat().st_mtime
+        except FileNotFoundError:
+            break
+        if now - mtime < min_age_s:
+            break  # too young: stop the pass here rather than skipping ahead in the chain
+        data = seg.path.read_bytes()
+        if hasattr(remote_store, "put_if_absent"):
+            remote_store.put_if_absent(seg.rel, data)
+        else:
+            remote_store.put(seg.rel, data)
+        _record_uploaded(ledger, seg.rel)
+        done.add(seg.rel)
+        uploaded += 1
+        confirmed_top = seg.head()
+        _write_json_fsync(top_state_path, confirmed_top)
+        notify_fn("WATCHDOG=1")
 
-            _record_uploaded(ledger, rel)
-            done.add(rel)
-            uploaded += 1
-            if confirmed_top is None or candidate_top["seq"] > confirmed_top["seq"]:
-                confirmed_top = candidate_top
-                _write_json_fsync(top_state_path, confirmed_top)
-            notify_fn("WATCHDOG=1")
+    # Abandoned siblings and files that do not link are left in place (never quarantined for being a sibling).
 
     # Write R2 head with NO R2 reads; retry on next pass if a previous head write failed.
     if confirmed_top is not None and confirmed_top["seq"] > written_head.get("seq", 0):

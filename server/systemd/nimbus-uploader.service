@@ -1,0 +1,22 @@
+[Unit]
+Description=NimbusIndex Spool-to-R2 Uploader
+After=network-online.target nimbus-probe.service
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=nimbus-probe
+Group=nimbus-probe
+WorkingDirectory=/opt/nimbus-probe/repo
+EnvironmentFile=/etc/nimbus-probe/env
+ExecStart=/opt/nimbus-probe/venv/bin/python -m server.uploader
+Restart=always
+RestartSec=10
+WatchdogSec=120s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/nimbus-probe
+
+[Install]
+WantedBy=multi-user.target

@@ -56,6 +56,11 @@ def round_counts(records: Iterable[dict], cfg: dict, region: Optional[str] = Non
         ctl = res.get("control")
         if ctl is None or not ctl["ok"]:
             continue                                          # the probe itself couldn't reach the outside world
+        if ctl.get("clock_synced") is False:
+            continue                                          # local chrony not synced: round is unusable
+        offset_ms = ctl.get("clock_offset_ms")
+        if offset_ms is not None and abs(offset_ms) > 1000:
+            continue                                          # local clock offset > 1 s: round is unusable
         for svc in cfg["services"]:
             r = res.get(svc)
             if r is None:

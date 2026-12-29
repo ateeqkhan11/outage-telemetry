@@ -314,3 +314,29 @@ def test_uploader_pruning_keeps_newest_uploaded_and_local_head(tmp_path):
     assert (spool / "runs/gcp/2026-11-03/1406.jsonl").exists()   # local head's file kept
     assert (spool / "runs/gcp/2026-11-03/1407.jsonl").exists()   # newest uploaded kept
     assert (spool / "chains/gcp/head.json").exists()
+
+
+def test_uploader_reads_only_pending_files_and_pings_watchdog_during_scan(tmp_path, monkeypatch):
+    """SRE final QA item 2: uploaded files are not re-read each pass; the watchdog is pinged during the scan."""
+    import server.uploader as up
+    spool = tmp_path / "spool"
+    now = 1_800_000_000.0
+    seq, h = 0, "0" * 64
+    for i in range(5):
+        recs, seq, h = _signed_minute("gcp", f"2026-11-03T14:0{i}Z", seq, h)
+        _put(spool, f"runs/gcp/2026-11-03/140{i}.jsonl", recs, now - 60)
+    remote = LocalStore(tmp_path / "r2")
+    assert drain_once("gcp", spool, remote, notify_fn=lambda s: True, now_fn=lambda: now) == 5
+    parsed = []
+    real = up.parse_segment
+
+    def spy(path, rel):
+        parsed.append(rel)
+        return real(path, rel)
+
+    monkeypatch.setattr(up, "parse_segment", spy)
+    notes = []
+    assert drain_once("gcp", spool, remote, notify_fn=lambda s: notes.append(s) or True, now_fn=lambda: now) == 0
+    # Only the newest ledger file is read (to confirm the durable top); the other uploaded files are not.
+    assert parsed == ["runs/gcp/2026-11-03/1404.jsonl"]
+    assert "WATCHDOG=1" in notes

@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set
 
 from probe.chain import GENESIS, load_private, load_public, public_b64, verify
-from probe.chainpick import Segment, load_segments, walk_chain
+from probe.chainpick import Segment, load_segments, parse_segment, walk_chain
 from probe.store import R2Store
 
 MIN_FILE_AGE_S = 5.0
@@ -71,9 +71,11 @@ def _load_uploaded_order(ledger: Path) -> List[str]:
     if not ledger.exists():
         return []
     out: List[str] = []
+    seen: Set[str] = set()
     for line in ledger.read_text().splitlines():
         rel = line.strip()
-        if rel and rel not in out:
+        if rel and rel not in seen:          # O(1) membership
+            seen.add(rel)
             out.append(rel)
     return out
 
@@ -173,8 +175,19 @@ def prune_old_uploaded(
             head_hash = json.loads(head_path.read_text()).get("hash")
         except (OSError, json.JSONDecodeError):
             head_hash = None
+        head_minute = None
+        try:
+            head_minute = json.loads(head_path.read_text()).get("minute")
+        except (OSError, json.JSONDecodeError):
+            head_minute = None
         if head_hash:
-            for s in load_segments(spool_dir, network):
+            if isinstance(head_minute, str) and len(head_minute) >= 16:
+                day, hhmm = head_minute[:10], head_minute[11:16].replace(":", "")
+                candidates = sorted((runs_root / day).glob(f"{hhmm}*.jsonl"))
+            else:
+                candidates = sorted(runs_root.glob("*/*.jsonl"))
+            for f in candidates:
+                s = parse_segment(f, f.relative_to(spool_dir).as_posix())
                 if s.ok and s.last.get("hash") == head_hash:
                     keep.add(s.rel)
     done = set(uploaded_order)
@@ -225,22 +238,43 @@ def drain_once(
 
     uploaded_order = _load_uploaded_order(ledger)
     done = set(uploaded_order)
-    segments = load_segments(spool_dir, network)
 
-    # Quarantine only files that are themselves corrupt (bad JSON/structure) or fail signature/hash,
-    # and only once they are old enough to be complete.
-    kept: List[Segment] = []
-    for s in segments:
-        reason = s.error if not s.ok else _signature_problem(s, pub)
-        if reason and s.rel not in done:
-            m = _mtime(s.path)
+    # Pending queue: only files not yet in the ledger are read and verified, each once per pass.
+    # Already-uploaded files are not re-read or re-verified.
+    segments: List[Segment] = []
+    base = spool_dir / "runs" / network
+    pending_files = sorted(base.glob("*/*.jsonl")) if base.exists() else []
+    for i, f in enumerate(pending_files):
+        if i % 200 == 0:
+            notify_fn("WATCHDOG=1")          # long scans must not starve the watchdog
+        rel = f.relative_to(spool_dir).as_posix()
+        if rel in done:
+            continue
+        seg = parse_segment(f, rel)
+        reason = seg.error if not seg.ok else _signature_problem(seg, pub)
+        if reason:
+            m = _mtime(f)
             if m is not None and now - m >= min_age_s:
-                _quarantine(spool_dir, network, s.path, reason)
+                _quarantine(spool_dir, network, f, reason)
                 continue
-        kept.append(s)
-    segments = kept
+        segments.append(seg)
 
-    confirmed_top = rebuild_confirmed_top(spool_dir, network, uploaded_order, segments)
+    # Durable confirmed top, written after every confirmed upload. The ledger stays the source of truth:
+    # the newest ledger entry's file (kept by pruning) is read once to confirm or rebuild the top, so a
+    # restart with a lost or stale top file recovers from the ledger without re-reading the whole spool.
+    confirmed_top = _read_json(top_state_path)
+    if uploaded_order:
+        newest = spool_dir / uploaded_order[-1]
+        if newest.exists():
+            seg = parse_segment(newest, uploaded_order[-1])
+            if seg.ok:
+                top = seg.head()
+                if confirmed_top is None or confirmed_top.get("hash") != top["hash"]:
+                    confirmed_top = top
+        elif confirmed_top is None:
+            confirmed_top = rebuild_confirmed_top(spool_dir, network, uploaded_order, load_segments(spool_dir, network))
+    elif confirmed_top is not None and int(confirmed_top.get("seq", 0)) != 0:
+        confirmed_top = None                                   # empty ledger: nothing confirmed
     written_head = _read_json(written_head_path) or {"seq": 0}
     uploaded = 0
 

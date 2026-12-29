@@ -11,7 +11,7 @@ Settings come from environment variables (see README):
   PROBE_REGIONS                    comma-separated AWS regions to probe (default us-east-1)
   PROBE_BUCKET, PROBE_OBJECT_KEY   S3 object to read (default probe.txt)
   PROBE_TABLE, PROBE_TABLE_KEY     DynamoDB table and the item key as JSON, e.g. {"pk": {"S": "probe"}}
-  PROBE_FUNCTION                   Lambda function name
+  PROBE_FUNCTION                   Lambda function name (non-default regions need PROBE_FUNCTION_<REGION>)
   PROBE_CONTROL_URL                control site (default Google's 204 endpoint)
 For non-default regions, region-specific overrides (e.g. PROBE_BUCKET_US_WEST_2) take precedence over the base
 PROBE_* variable when set.
@@ -89,7 +89,7 @@ def aws_checks(env: Mapping[str, str] = os.environ, region: str = TARGET_REGION)
     obj_key = region_env(env, "PROBE_OBJECT_KEY", region, "probe.txt")
     table = region_env(env, "PROBE_TABLE", region, require_override=True)
     key = json.loads(region_env(env, "PROBE_TABLE_KEY", region, '{"pk": {"S": "probe"}}'))
-    fn_name = region_env(env, "PROBE_FUNCTION", region)
+    fn_name = region_env(env, "PROBE_FUNCTION", region, require_override=True)
 
     def s3_get():
         s3.get_object(Bucket=bucket, Key=obj_key)["Body"].read()

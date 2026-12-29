@@ -89,6 +89,25 @@ def test_probe_regions_defaults_and_parsing():
         region_env({"PROBE_TABLE": "outage-probe"}, "PROBE_TABLE", "us-west-2", require_override=True)
 
 
+def test_probe_function_requires_per_region_override(monkeypatch):
+    """Reviewer scenario: a non-default region must not silently invoke the us-east-1 Lambda."""
+    import pytest
+    from probe.checks import aws_checks
+    for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.delenv(k, raising=False)
+    env = {
+        "PROBE_BUCKET": "base-b", "PROBE_BUCKET_US_WEST_2": "west-b",
+        "PROBE_TABLE": "base-t", "PROBE_TABLE_US_WEST_2": "west-t",
+        "PROBE_FUNCTION": "east-fn",
+    }
+    with pytest.raises(ValueError, match="PROBE_FUNCTION_US_WEST_2"):
+        aws_checks(env, "us-west-2")
+    env["PROBE_FUNCTION_US_WEST_2"] = "west-fn"
+    checks = aws_checks(env, "us-west-2")          # override present: builds, no AWS call
+    assert [c[0] for c in checks] == ["s3", "dynamodb", "lambda", "ec2", "sts"]
+    aws_checks({"PROBE_BUCKET": "b", "PROBE_TABLE": "t", "PROBE_FUNCTION": "east-fn"}, "us-east-1")
+
+
 def test_run_multi_region_keeps_single_chain_and_signed_targets(tmp_path):
     store = LocalStore(tmp_path)
     clock, sleep = fake_clock(1793714700.0)

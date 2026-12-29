@@ -103,16 +103,35 @@ def round_counts(records: Iterable[dict], cfg: dict, region: Optional[str] = Non
     counts, minutes, _ = round_counts_with_reasons(records, cfg, region=region)
     return counts, minutes
 
+def _server_state(f: int, n: int, share: float) -> str:
+    return "unusable" if n == 0 else ("fail" if f / n >= share else "ok")
+
+
+def _oracle_servers_disagree(by_net, recent, svc: str, share: float) -> bool:
+    """Oracle vote rule (Michael, Dec 29, 2026): if oracle-a and oracle-b both have usable checks for the
+    service and their states differ, Oracle's company vote for that minute is unknown. Oracle is one vote."""
+    states = []
+    for net in ("oracle-a", "oracle-b"):
+        f = sum(by_net[m][net][svc][0] for m in recent if net in by_net[m] and svc in by_net[m][net])
+        n = sum(by_net[m][net][svc][1] for m in recent if net in by_net[m] and svc in by_net[m][net])
+        states.append(_server_state(f, n, share))
+    return "unusable" not in states and states[0] != states[1]
+
+
 def states_from_counts(counts: Dict[str, Dict[str, Dict[str, List[int]]]], minutes: List[str], cfg: dict) -> Dict[str, Dict[str, str]]:
     """{minute: {service: 'down' | 'up' | 'unknown'}} from per-network counts (see round_counts)."""
     ops = operator_map(cfg)
     by_op: Dict[str, Dict[str, Dict[str, List[int]]]] = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: [0, 0])))
+    by_net: Dict[str, Dict[str, Dict[str, List[int]]]] = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: [0, 0])))
     for minute, nets in counts.items():
         for net, svcs in nets.items():
             for svc, (f, n) in svcs.items():
                 c = by_op[minute][ops.get(net, net)][svc]
                 c[0] += f
                 c[1] += n
+                d = by_net[minute][net][svc]
+                d[0] += f
+                d[1] += n
     window, share = int(cfg.get("window_minutes", 1)), float(cfg.get("window_fail_share", 1.0))
     need = cfg["operators_required"]
     all_ops = sorted({op for m in by_op.values() for op in m})
@@ -129,6 +148,8 @@ def states_from_counts(counts: Dict[str, Dict[str, Dict[str, List[int]]]], minut
                 n = sum(by_op[m][op][svc][1] for m in recent if op in by_op[m])
                 # share 1.0 (the minute rule): an operator fails only if every usable check it made failed
                 st = "unusable" if n == 0 else ("fail" if f / n >= share else "ok")
+                if op == "oracle" and _oracle_servers_disagree(by_net, recent, svc, share):
+                    st = "unusable"                           # servers disagree: Oracle's one company vote is unknown
                 fails += st == "fail"
                 usable += st != "unusable"
             out[minute][svc] = "down" if fails >= need else ("unknown" if usable < need else "up")

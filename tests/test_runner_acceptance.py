@@ -386,7 +386,30 @@ def test_14_sigterm_closes_current_minute_durably(tmp_path, monkeypatch):
 
 
 def test_15_oracle_pooling_rule():
-    pytest.skip("Oracle pooling rule is pending Michael and Actuary")
+    """Oracle vote rule (Michael, Dec 29, 2026): if oracle-a and oracle-b disagree, Oracle's company vote is unknown."""
+    from probe.detect import minute_states
+    cfg = {"region": "us-east-1", "services": ["s3"], "operators_required": 2,
+           "operators": {"github": "microsoft", "cloudflare": "cloudflare", "oracle-a": "oracle", "oracle-b": "oracle"},
+           "voting_networks": ["github", "cloudflare", "oracle-a", "oracle-b"]}
+    m = "2026-12-29T12:00Z"
+
+    def rows(net, ok):
+        clk = {"clock_synced": True, "clock_offset_ms": 0}
+        return [{"network": net, "minute": m, "at": m, "service": "control", "ok": True, **clk},
+                {"network": net, "minute": m, "at": m, "service": "s3", "ok": ok, "kind": "ok" if ok else "timeout"}]
+
+    # Only github (ok) and Oracle report. If the disagreeing Oracle vote counted as ok, two companies would
+    # report and the minute would be up; as unknown it leaves one reporting company, so the minute is unknown.
+    disagree = rows("oracle-a", False) + rows("oracle-b", True) + rows("github", True)
+    assert minute_states(disagree, cfg)[m]["s3"] == "unknown"
+    agree_ok = rows("oracle-a", True) + rows("oracle-b", True) + rows("github", True)
+    assert minute_states(agree_ok, cfg)[m]["s3"] == "up"
+    # Both Oracle servers fail: Oracle casts one failing vote, so with github failing the minute is down.
+    both_fail = rows("oracle-a", False) + rows("oracle-b", False) + rows("github", False) + rows("cloudflare", True)
+    assert minute_states(both_fail, cfg)[m]["s3"] == "down"
+    # One Oracle server missing is not a disagreement: the reporting server decides Oracle's vote.
+    one_fails = rows("oracle-a", False) + rows("github", False) + rows("cloudflare", True)
+    assert minute_states(one_fails, cfg)[m]["s3"] == "down"
 
 
 def test_never_overwrite_writes_dup_seq_file(tmp_path):

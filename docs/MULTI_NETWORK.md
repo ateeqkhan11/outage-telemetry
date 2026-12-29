@@ -19,7 +19,7 @@ Quorum is counted by **independent company**, never by raw server count:
 
 Oracle Always Free provides two micro VMs. Running two VMs under a single network ID would risk chain forks whenever both VMs write to the same chain head. Instead, each VM has its own network ID (`oracle-a` and `oracle-b`), its own on-server Ed25519 key, and its own hash chain. Both IDs map to company `oracle` in `probe/networks.py` and `trigger_v1_multi_network_draft.json`.
 
-- **Open decision (Oracle pooling semantics):** Before promoting `oracle-a` and `oracle-b`, founders and Actuary must decide whether company `oracle` fails a minute when **pooled** usable calls across both VMs cross the fail share, OR when **any single server** fails with >=5 usable calls.
+- **Oracle vote rule (decided by Michael, Dec 29, 2026):** Votes are always counted by company, so Oracle is one vote. If `oracle-a` and `oracle-b` disagree on a minute for a service (both have usable checks and one fails while the other is ok), Oracle's company vote for that minute is **unknown**. If only one Oracle server reports, that server decides Oracle's vote. Implemented in `probe/detect.py` (`_oracle_servers_disagree`) before any shadow data exists.
 
 Azure is intentionally excluded because GitHub Actions already represents Microsoft.
 
@@ -31,7 +31,7 @@ Azure is intentionally excluded because GitHub Actions already represents Micros
 - **Promotion bar:** A shadow network may be promoted to `voting_networks` **only after 14 consecutive days at >=95% per-minute coverage** with a valid signed chain.
 - **Forward-only change log:** Every promotion is recorded as a dated change-log entry and applied **going forward only**. Historical minutes are never re-scored under a new voter set.
 - **Per-minute voter attribution:** Every scored minute records which companies had usable voting data (`minute_voters` in `probe/detect.py`, surfaced in `status/latest.json` as `last_minute_voters`) so an earlier 2-company stretch is never compared as if it had 4 companies.
-- **Quorum under N >= 3 companies (open founder/actuary decision):** Actuary recommends keeping the floor at 2 failing companies AND requiring failing companies to outnumber healthy companies with usable data (so a 2-2 split does not fail), written generally for N companies.
+- **Quorum with 3 or more companies:** a service-minute is down only when at least 2 companies fail **and** the failing companies outnumber the working companies with usable data (so a 2-2 split is not down). A minute with only 1 company reporting is unknown.
 
 ## 3. Always-On VM Runner Design
 

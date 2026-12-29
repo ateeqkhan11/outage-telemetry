@@ -31,7 +31,7 @@ Azure is intentionally excluded because GitHub Actions already represents Micros
 - **Promotion bar:** A shadow network may be promoted to `voting_networks` **only after 14 consecutive days at >=95% per-minute coverage** with a valid signed chain.
 - **Forward-only change log:** Every promotion is recorded as a dated change-log entry and applied **going forward only**. Historical minutes are never re-scored under a new voter set.
 - **Per-minute voter attribution:** Every scored minute records which companies had usable voting data (`minute_voters` in `probe/detect.py`, surfaced in `status/latest.json` as `last_minute_voters`) so an earlier 2-company stretch is never compared as if it had 4 companies.
-- **Quorum with 3 or more companies:** a service-minute is down only when at least 2 companies fail **and** the failing companies outnumber the working companies with usable data (so a 2-2 split is not down). A minute with only 1 company reporting is unknown.
+- **Quorum with 3 or more companies:** **PROPOSED, needs Michael's dated approval before first promotion; not implemented.** a service-minute is down only when at least 2 companies fail **and** the failing companies outnumber the working companies with usable data (so a 2-2 split is not down). A minute with only 1 company reporting is unknown.
 
 ## 3. Always-On VM Runner Design
 

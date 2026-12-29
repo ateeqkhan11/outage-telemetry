@@ -8,14 +8,22 @@
 #   3. No probe trigger depends on us-west-2, and a reference probe outside us-west-2 exists before judging us-west-2.
 #
 # Usage (in AWS CloudShell, signed into a company's test account):
-#   bash infra/aws/regions_targets.sh                     # creates targets in us-west-2 and eu-west-1
-#   REGIONS="us-west-2 eu-west-1" bash infra/aws/regions_targets.sh
+#   EXPECTED_ACCOUNT=123456789012 bash infra/aws/regions_targets.sh
+#   EXPECTED_ACCOUNT=123456789012 REGIONS="us-west-2 eu-west-1" bash infra/aws/regions_targets.sh
 set -euo pipefail
 export AWS_PAGER=""
 
+if [ -z "${EXPECTED_ACCOUNT:-}" ]; then
+  echo "ERROR: EXPECTED_ACCOUNT must be set to the 12-digit target AWS account ID before running this script." >&2
+  exit 1
+fi
 REGIONS="${REGIONS:-us-west-2 eu-west-1}"
 IAM_USER="${IAM_USER:-outage-probe}"
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+if [ "$ACCOUNT" != "$EXPECTED_ACCOUNT" ]; then
+  echo "ERROR: Signed into AWS account $ACCOUNT, but EXPECTED_ACCOUNT is $EXPECTED_ACCOUNT. Aborting." >&2
+  exit 1
+fi
 TAG="Key=project,Value=outage-probe"
 
 say() { printf '\n== %s\n' "$*"; }

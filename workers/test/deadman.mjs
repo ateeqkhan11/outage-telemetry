@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { checkDeadman } from "../src/deadman.js";
+import { checkDeadman, resetMemoryState } from "../src/deadman.js";
 
+resetMemoryState();
 const now = new Date("2026-12-29T12:10:00.000Z");
 
 const fakeR2 = {
   data: {
-    "chains/gcp/head.json": JSON.stringify({ seq: 100, hash: "abc", at: "2026-12-29T12:08:00.000Z" }),
-    "chains/oracle-a/head.json": JSON.stringify({ seq: 50, hash: "def", at: "2026-12-29T12:02:00.000Z" }),
-    // oracle-b missing
+    // Even if R2 has a stale github head, github MUST be read from data branch URL, not R2!
+    "chains/github/head.json": JSON.stringify({ seq: 1, hash: "bad", at: "2026-12-29T00:00:00.000Z" }),
+    "chains/gcp/head.json": JSON.stringify({ seq: 100, hash: "abc", at: "2026-12-29T12:04:50.000Z" }), // 310s -> stale
   },
   async get(k) {
     if (!(k in this.data)) return null;
@@ -23,7 +24,7 @@ const fakeDb = {
         return {
           async first() {
             if (net === "cloudflare") {
-              return { body: JSON.stringify({ seq: 200, hash: "cf", at: "2026-12-29T12:09:00.000Z" }) };
+              return { body: JSON.stringify({ seq: 200, hash: "cf", at: "2026-12-29T12:09:00.000Z" }) }; // 60s -> ok
             }
             return null;
           },
@@ -33,14 +34,21 @@ const fakeDb = {
   },
 };
 
-let webhookPayloads = [];
+const kvStore = new Map();
+const fakeKV = {
+  async get(k) { return kvStore.get(k) ?? null; },
+  async put(k, v) { kvStore.set(k, v); },
+};
+
+const webhookPayloads = [];
 const fakeFetch = async (url, init) => {
   if (url === "https://alerts.example/hook") {
     webhookPayloads.push(JSON.parse(init.body));
     return { ok: true, status: 200 };
   }
   if (url.endsWith("/chains/github/head.json")) {
-    return { ok: true, status: 200, json: async () => ({ seq: 300, hash: "gh", at: "2026-12-29T12:07:00.000Z" }) };
+    // 10 minutes old (600s): ok for github (15 min = 900s threshold)
+    return { ok: true, status: 200, json: async () => ({ seq: 300, hash: "gh", at: "2026-12-29T12:00:00.000Z" }) };
   }
   return { ok: false, status: 404 };
 };
@@ -48,22 +56,46 @@ const fakeFetch = async (url, init) => {
 const env = {
   DB: fakeDb,
   PROBE_R2: fakeR2,
+  DEADMAN_KV: fakeKV,
   DEADMAN_HEADS_BASE_URL: "https://raw.githubusercontent.com/ateeqkhan11/outage-telemetry/data",
   DEADMAN_WEBHOOK_URL: "https://alerts.example/hook",
-  DEADMAN_MAX_AGE_MIN: "5",
+  DEADMAN_MONITORED_JSON: JSON.stringify({
+    github: { start_date: "2026-11-30", max_age_s: 900 },
+    cloudflare: { start_date: "2026-11-30", max_age_s: 300 },
+    gcp: { start_date: "2026-12-29", max_age_s: 300 },
+    "oracle-a": { start_date: null, max_age_s: 300 },        // no start_date -> NOT monitored
+    "oracle-b": { start_date: "2027-01-15", max_age_s: 300 }, // future start_date -> NOT monitored
+  }),
 };
 
-const res = await checkDeadman(env, now, fakeFetch);
-assert.equal(res.ok, false);
-assert.deepEqual(res.stale, ["oracle-a", "oracle-b"]);
-assert.equal(res.networks.cloudflare.stale, false);
-assert.equal(res.networks.github.stale, false);
-assert.equal(res.networks.gcp.stale, false);
-assert.equal(res.networks["oracle-a"].stale, true);
-assert.equal(res.networks["oracle-a"].age_min, 8);
-assert.equal(res.networks["oracle-b"].stale, true);
-assert.equal(res.networks["oracle-b"].reason, "no head found");
+// 1. Read-only GET /deadman (sendAlert: false) MUST NEVER send a webhook
+const ro = await checkDeadman(env, now, fakeFetch, { sendAlert: false });
+assert.equal(ro.ok, false);
+assert.deepEqual(ro.stale, ["gcp"]);
+assert.deepEqual(ro.skipped, ["oracle-a", "oracle-b"]);
+assert.equal(ro.networks.github.stale, false);
+assert.equal(ro.networks.github.age_s, 600);
+assert.equal(ro.networks.gcp.age_s, 310);
+assert.equal(webhookPayloads.length, 0);
+
+// 2. Scheduled run (sendAlert: true): state transition ok -> stale fires webhook once
+const s1 = await checkDeadman(env, now, fakeFetch, { sendAlert: true });
+assert.equal(s1.transitions.length, 1);
+assert.equal(s1.transitions[0].network, "gcp");
+assert.equal(s1.transitions[0].to, "stale");
 assert.equal(webhookPayloads.length, 1);
-assert.deepEqual(webhookPayloads[0].stale, ["oracle-a", "oracle-b"]);
+
+// 3. Second scheduled run with same stale state: NO duplicate webhook
+const s2 = await checkDeadman(env, now, fakeFetch, { sendAlert: true });
+assert.equal(s2.transitions.length, 0);
+assert.equal(webhookPayloads.length, 1);
+
+// 4. Recovery: gcp becomes fresh -> state transition stale -> ok fires recovery webhook once
+fakeR2.data["chains/gcp/head.json"] = JSON.stringify({ seq: 101, hash: "abc2", at: "2026-12-29T12:09:30.000Z" });
+const s3 = await checkDeadman(env, now, fakeFetch, { sendAlert: true });
+assert.equal(s3.ok, true);
+assert.equal(s3.transitions.length, 1);
+assert.equal(s3.transitions[0].to, "ok");
+assert.equal(webhookPayloads.length, 2);
 
 console.log("deadman test passed");

@@ -167,7 +167,7 @@ export default {
     const now = new Date(event.scheduledTime);
     ctx.waitUntil(dispatchGithub(env, now).then((m) => console.log("github:", m)));
     if (env.DEADMAN_ENABLED === "1") {
-      ctx.waitUntil(checkDeadman(env, now).then((r) => {
+      ctx.waitUntil(checkDeadman(env, now, fetch, { sendAlert: true }).then((r) => {
         if (!r.ok) console.warn("deadman stale:", r.stale.join(", "));
       }));
     }
@@ -182,7 +182,7 @@ export default {
     if (req.method !== "GET") return json({ error: "read only" }, 405);
     await ensureSchema(env.DB);
     if (url.pathname === "/head") return json(await getHead(env.DB));
-    if (url.pathname === "/deadman") return json(await checkDeadman(env, new Date()));
+    if (url.pathname === "/deadman") return json(await checkDeadman(env, new Date(), fetch, { sendAlert: false }));
     if (url.pathname === "/runs") {
       const day = url.searchParams.get("day") || "";
       if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return json({ error: "day=YYYY-MM-DD required" }, 400);

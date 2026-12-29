@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh the Google identity token every 20 minutes (tokens last about 1 hour)
+
+[Timer]
+OnBootSec=10s
+OnUnitActiveSec=20min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

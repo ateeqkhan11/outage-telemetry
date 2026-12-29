@@ -114,8 +114,27 @@ validate_env() {
   # AWS credentials: either static read-only keys, or federation mode (AWS_ROLE_ARN plus a web identity
   # token file, e.g. Google workload identity federation writing to AWS_WEB_IDENTITY_TOKEN_FILE).
   if grep -Eq "^[[:space:]]*AWS_ROLE_ARN=.+" "$ENV_FILE"; then
+    if grep -Eq "^[[:space:]]*(AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY)=.+" "$ENV_FILE"; then
+      echo "Mixed AWS credentials: AWS_ROLE_ARN (federation mode) and static AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY are both set." >&2
+      echo "Remove the static keys for federation, or remove AWS_ROLE_ARN to use static keys." >&2
+      return 1
+    fi
     if ! grep -Eq "^[[:space:]]*AWS_WEB_IDENTITY_TOKEN_FILE=.+" "$ENV_FILE"; then
       echo "AWS_ROLE_ARN is set (federation mode) but AWS_WEB_IDENTITY_TOKEN_FILE is missing." >&2
+      return 1
+    fi
+    FED_TOKEN="$(grep -E "^[[:space:]]*AWS_WEB_IDENTITY_TOKEN_FILE=.+" "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d '[:space:]')"
+    if [ "$NETWORK" = "gcp" ]; then
+      # Google identity tokens expire after about 1 hour: install and start the refresh timer, then fetch once.
+      cp "$INSTALL_DIR/repo/server/systemd/nimbus-gcp-token.service" /etc/systemd/system/nimbus-gcp-token.service
+      cp "$INSTALL_DIR/repo/server/systemd/nimbus-gcp-token.timer" /etc/systemd/system/nimbus-gcp-token.timer
+      chmod +x "$INSTALL_DIR/repo/server/refresh_gcp_identity_token.sh"
+      systemctl daemon-reload
+      systemctl enable --now nimbus-gcp-token.timer
+      systemctl start nimbus-gcp-token.service || echo "WARNING: initial Google identity token fetch failed." >&2
+    fi
+    if ! sudo -u nimbus-probe test -r "$FED_TOKEN" || [ ! -s "$FED_TOKEN" ]; then
+      echo "Federation token file $FED_TOKEN is missing, empty, or not readable by nimbus-probe." >&2
       return 1
     fi
   else

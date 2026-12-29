@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh the Google identity token for AWS workload identity federation
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/nimbus-probe/repo/server/refresh_gcp_identity_token.sh

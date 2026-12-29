@@ -1,19 +1,20 @@
-"""Separate spool uploader: drains signed minute files from the local spool to R2 in order.
+"""Separate spool uploader: drains signed minute files from the local spool to R2 in canonical chain order.
 
   python -m server.uploader --network gcp --spool /var/lib/nimbus-probe/spool
 
 Safety properties:
-  - No R2 reads for head tracking: keeps local `last_confirmed_top.<net>.json` and
-    `last_head_written.<net>.json`, advancing R2 `chains/<net>/head.json` whenever the
-    confirmed top advances and retrying failed head writes on the next pass.
-  - Uploads minute files create-only (`If-None-Match: *`), treating identical bytes already
-    present as success.
-  - Skips files modified within the last 5 seconds (avoiding races with writers).
-  - Validates JSON structure and chain links before uploading; quarantines corrupt files with
-    an alert log so they never silently block subsequent minutes.
+  - Files are ordered by the chain (probe.chainpick, following prev/seq links), never by file name.
+    Suffixed siblings (HHMM-<seq>.jsonl) are treated like HHMM.jsonl; undecided siblings are held.
+  - No R2 reads for head tracking: the last confirmed top is rebuilt from the upload ledger on every
+    pass, and R2 chains/<net>/head.json is written whenever the confirmed top advances (a failed head
+    write is retried on the next pass).
+  - Uploads minute files create-only (If-None-Match: *), treating identical bytes already present as success.
+  - Stops the pass at the first file that is younger than 5 seconds (never skips past it).
+  - Quarantines only a file that is itself corrupt JSON or fails its signature/hash. A real chain break
+    stops the pass with an ALERT and never quarantines the files after the break.
   - fsyncs the append-only upload ledger on every confirmed file.
-  - Prunes local spool files confirmed uploaded and older than 7 days, and warns at >=80% disk
-    usage; never deletes anything not yet confirmed uploaded.
+  - Prunes local spool files confirmed uploaded and older than 7 days, always keeping the newest uploaded
+    file and the local head; warns at >=80% disk usage; never deletes anything not yet confirmed uploaded.
 """
 from __future__ import annotations
 
@@ -26,10 +27,10 @@ import socket
 import sys
 import time
 from pathlib import Path
-from typing import Callable, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set
 
-from probe.chain import GENESIS
-from probe.chainpick import load_segments, walk_chain
+from probe.chain import GENESIS, load_private, load_public, public_b64, verify
+from probe.chainpick import Segment, load_segments, walk_chain
 from probe.store import R2Store
 
 MIN_FILE_AGE_S = 5.0
@@ -52,10 +53,29 @@ def sd_notify(state: str) -> bool:
         return False
 
 
-def _load_uploaded(ledger: Path) -> Set[str]:
+def load_verify_key(network: str, env=os.environ):
+    """Public key used to check signatures: PROBE_PUBLIC_KEY_FILE, keys/<net>.pub, or derived from the signing key."""
+    p = env.get("PROBE_PUBLIC_KEY_FILE", "").strip()
+    if p and Path(p).is_file():
+        return load_public(Path(p).read_text().strip())
+    repo_pub = Path(__file__).resolve().parent.parent / "keys" / f"{network}.pub"
+    if repo_pub.is_file():
+        return load_public(repo_pub.read_text().strip())
+    kf = env.get("PROBE_SIGNING_KEY_FILE", "").strip()
+    if kf and Path(kf).is_file():
+        return load_public(public_b64(load_private(Path(kf).read_text().strip())))
+    return None
+
+
+def _load_uploaded_order(ledger: Path) -> List[str]:
     if not ledger.exists():
-        return set()
-    return {line.strip() for line in ledger.read_text().splitlines() if line.strip()}
+        return []
+    out: List[str] = []
+    for line in ledger.read_text().splitlines():
+        rel = line.strip()
+        if rel and rel not in out:
+            out.append(rel)
+    return out
 
 
 def _record_uploaded(ledger: Path, rel: str) -> None:
@@ -82,6 +102,15 @@ def _read_json(path: Path) -> Optional[dict]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _signature_problem(seg: Segment, pub) -> Optional[str]:
+    if pub is None or not seg.ok:
+        return None
+    problems = verify(seg.records, pub)
+    # Link problems against the previous file are chain questions, not corruption of this file.
+    bad = [p for p in problems if "does not link" not in p and "sequence jumps" not in p]
+    return "; ".join(bad[:3]) if bad else None
+
+
 def _quarantine(spool_dir: Path, network: str, file_path: Path, reason: str) -> Path:
     q_dir = spool_dir / "quarantine" / network / file_path.parent.name
     q_dir.mkdir(parents=True, exist_ok=True)
@@ -99,21 +128,60 @@ def _check_disk_usage(spool_dir: Path, disk_usage_fn=shutil.disk_usage) -> float
     return pct
 
 
+def rebuild_confirmed_top(spool_dir: Path, network: str, uploaded_order: List[str],
+                          segments: List[Segment]) -> Optional[dict]:
+    """Rebuild the last confirmed top from the ledger.
+
+    Uses the ledger entries whose files are still present. If older uploaded files were pruned, the walk
+    starts from the earliest remaining uploaded file's own start instead of GENESIS.
+    """
+    done = set(uploaded_order)
+    ups = [s for s in segments if s.ok and s.rel in done]
+    if not ups:
+        return None
+    by_rel = {s.rel: s for s in ups}
+    walk = walk_chain(ups)
+    if walk.chain:
+        return walk.tip
+    # The chain start was pruned: begin at the earliest remaining uploaded file (ledger order).
+    for rel in uploaded_order:
+        s = by_rel.get(rel)
+        if s is None:
+            continue
+        w = walk_chain(ups, s.first["prev"], int(s.first["seq"]) - 1)
+        if w.chain:
+            return w.tip
+    return None
+
+
 def prune_old_uploaded(
     network: str,
     spool_dir: Path,
-    done: Set[str],
+    uploaded_order: List[str],
     now: float,
     max_age_s: float = PRUNE_AGE_S,
 ) -> int:
-    """Delete local spool files that are BOTH confirmed uploaded AND older than max_age_s."""
+    """Delete confirmed-uploaded spool files older than max_age_s, keeping the newest uploaded file and local head."""
+    spool_dir = Path(spool_dir)
     runs_root = spool_dir / "runs" / network
-    if not runs_root.exists():
+    if not runs_root.exists() or not uploaded_order:
         return 0
+    keep: Set[str] = {uploaded_order[-1]}                     # newest uploaded file (ledger order)
+    head_path = spool_dir / "chains" / network / "head.json"  # local head written by the runner: never deleted
+    if head_path.exists():
+        try:
+            head_hash = json.loads(head_path.read_text()).get("hash")
+        except (OSError, json.JSONDecodeError):
+            head_hash = None
+        if head_hash:
+            for s in load_segments(spool_dir, network):
+                if s.ok and s.last.get("hash") == head_hash:
+                    keep.add(s.rel)
+    done = set(uploaded_order)
     removed = 0
     for f in sorted(runs_root.glob("*/*.jsonl")):
         rel = f.relative_to(spool_dir).as_posix()
-        if rel not in done:
+        if rel not in done or rel in keep:
             continue
         try:
             age = now - f.stat().st_mtime
@@ -125,13 +193,11 @@ def prune_old_uploaded(
     return removed
 
 
-def _confirmed_from_ledger(spool_dir: Path, network: str, done: Set[str]) -> Optional[dict]:
-    """Tip of the canonical chain among the files the ledger says were uploaded (used when the state file is missing)."""
-    segs = [s for s in load_segments(spool_dir, network) if s.rel in done]
-    if not segs:
+def _mtime(p: Path) -> Optional[float]:
+    try:
+        return p.stat().st_mtime
+    except FileNotFoundError:
         return None
-    walk = walk_chain(segs)
-    return walk.tip if walk.chain else None
 
 
 def drain_once(
@@ -143,77 +209,88 @@ def drain_once(
     min_age_s: float = MIN_FILE_AGE_S,
     prune_age_s: float = PRUNE_AGE_S,
     disk_usage_fn=shutil.disk_usage,
+    pub=None,
 ) -> int:
     """Upload pending minute files for `network` in canonical chain order; return count uploaded."""
     spool_dir = Path(spool_dir)
     spool_dir.mkdir(parents=True, exist_ok=True)
     now = now_fn()
     _check_disk_usage(spool_dir, disk_usage_fn=disk_usage_fn)
+    if pub is None:
+        pub = load_verify_key(network)
 
     ledger = spool_dir / f"uploaded.{network}.txt"
-    top_state_path = spool_dir / f"last_confirmed_top.{network}.json"
     written_head_path = spool_dir / f"last_head_written.{network}.json"
+    top_state_path = spool_dir / f"last_confirmed_top.{network}.json"
 
-    done = _load_uploaded(ledger)
-    confirmed_top = _read_json(top_state_path)
-    if confirmed_top is None:
-        confirmed_top = _confirmed_from_ledger(spool_dir, network, done)
-    written_head = _read_json(written_head_path) or {"seq": 0}
-
+    uploaded_order = _load_uploaded_order(ledger)
+    done = set(uploaded_order)
     segments = load_segments(spool_dir, network)
-    by_rel = {s.rel: s for s in segments}
-    uploaded = 0
-    quarantined: Set[str] = set()
 
-    # Corrupt files (bad JSON / structure) are quarantined wherever they sit; they carry no usable links.
+    # Quarantine only files that are themselves corrupt (bad JSON/structure) or fail signature/hash,
+    # and only once they are old enough to be complete.
+    kept: List[Segment] = []
     for s in segments:
-        if s.ok or s.rel in done:
-            continue
-        try:
-            if now - s.path.stat().st_mtime < min_age_s:
+        reason = s.error if not s.ok else _signature_problem(s, pub)
+        if reason and s.rel not in done:
+            m = _mtime(s.path)
+            if m is not None and now - m >= min_age_s:
+                _quarantine(spool_dir, network, s.path, reason)
                 continue
-        except FileNotFoundError:
-            continue
-        _quarantine(spool_dir, network, s.path, s.error or "corrupt")
-        quarantined.add(s.rel)
+        kept.append(s)
+    segments = kept
 
-    start_hash = confirmed_top["hash"] if confirmed_top else GENESIS
-    start_seq = int(confirmed_top["seq"]) if confirmed_top else 0
-    walk = walk_chain([s for s in segments if s.rel not in quarantined], start_hash, start_seq)
-    if walk.held:
-        print(f"{network}: holding undecided sibling files {[s.rel for s in walk.held]} until a later minute links back",
-              flush=True)
+    confirmed_top = rebuild_confirmed_top(spool_dir, network, uploaded_order, segments)
+    written_head = _read_json(written_head_path) or {"seq": 0}
+    uploaded = 0
 
-    for seg in walk.chain:
-        if seg.rel in done:
-            continue
-        try:
-            mtime = seg.path.stat().st_mtime
-        except FileNotFoundError:
+    while True:
+        start_hash = confirmed_top["hash"] if confirmed_top else GENESIS
+        start_seq = int(confirmed_top["seq"]) if confirmed_top else 0
+        walk = walk_chain(segments, start_hash, start_seq)
+        if walk.held:
+            print(f"{network}: holding undecided sibling files {[s.rel for s in walk.held]} until a later minute links back",
+                  flush=True)
+        progressed = False
+        stopped = False
+        for seg in walk.chain:
+            if seg.rel in done:
+                continue
+            m = _mtime(seg.path)
+            if m is None:
+                stopped = True
+                break
+            if now - m < min_age_s:
+                stopped = True  # too young: stop the pass here, never skip past it
+                break
+            data = seg.path.read_bytes()
+            if hasattr(remote_store, "put_if_absent"):
+                remote_store.put_if_absent(seg.rel, data)
+            else:
+                remote_store.put(seg.rel, data)
+            _record_uploaded(ledger, seg.rel)
+            uploaded_order.append(seg.rel)
+            done.add(seg.rel)
+            uploaded += 1
+            confirmed_top = seg.head()
+            _write_json_fsync(top_state_path, confirmed_top)
+            progressed = True
+            notify_fn("WATCHDOG=1")
+        if stopped or not progressed:
+            if not stopped and not walk.held:
+                tip_seq = int(confirmed_top["seq"]) if confirmed_top else 0
+                ahead = [s.rel for s in segments if s.ok and s.rel not in done and int(s.first["seq"]) > tip_seq]
+                if ahead:
+                    print(f"ALERT: {network}: chain break after seq {tip_seq}; files not linked to the chain were left "
+                          f"in place (not quarantined): {sorted(ahead)}", file=sys.stderr, flush=True)
             break
-        if now - mtime < min_age_s:
-            break  # too young: stop the pass here rather than skipping ahead in the chain
-        data = seg.path.read_bytes()
-        if hasattr(remote_store, "put_if_absent"):
-            remote_store.put_if_absent(seg.rel, data)
-        else:
-            remote_store.put(seg.rel, data)
-        _record_uploaded(ledger, seg.rel)
-        done.add(seg.rel)
-        uploaded += 1
-        confirmed_top = seg.head()
-        _write_json_fsync(top_state_path, confirmed_top)
-        notify_fn("WATCHDOG=1")
-
-    # Abandoned siblings and files that do not link are left in place (never quarantined for being a sibling).
 
     # Write R2 head with NO R2 reads; retry on next pass if a previous head write failed.
-    if confirmed_top is not None and confirmed_top["seq"] > written_head.get("seq", 0):
-        head_key = f"chains/{network}/head.json"
-        remote_store.put(head_key, json.dumps(confirmed_top).encode("utf-8"))
+    if confirmed_top is not None and int(confirmed_top["seq"]) > int(written_head.get("seq", 0)):
+        remote_store.put(f"chains/{network}/head.json", json.dumps(confirmed_top).encode("utf-8"))
         _write_json_fsync(written_head_path, confirmed_top)
 
-    prune_old_uploaded(network, spool_dir, done, now=now, max_age_s=prune_age_s)
+    prune_old_uploaded(network, spool_dir, uploaded_order, now=now, max_age_s=prune_age_s)
     notify_fn("WATCHDOG=1")
     return uploaded
 

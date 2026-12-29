@@ -142,7 +142,7 @@ def test_uploader_skips_fresh_files_quarantines_corrupt_prunes_old_and_warns_dis
     assert "WARNING: spool disk usage at 85.0%" in err_out
     assert "ALERT: quarantined corrupt spool file" in err_out
     assert (spool / "quarantine/gcp/2026-11-03/1405b.jsonl").exists()
-    assert not p1.exists()  # confirmed uploaded and >7d -> pruned
+    assert p1.exists()  # >7d but it is the newest uploaded file, which pruning always keeps
     assert p2.exists()      # fresh & not uploaded -> kept!
 
     # Advance clock 10s -> 1406 is now >5s old, links cleanly to 1405, and uploads
@@ -154,6 +154,7 @@ def test_uploader_skips_fresh_files_quarantines_corrupt_prunes_old_and_warns_dis
     )
     assert n2 == 1
     assert json.loads(remote.get("chains/gcp/head.json"))["seq"] == 4
+    assert not p1.exists()  # now 1406 is the newest uploaded file, so old 1405 may be pruned
 
 
 def test_server_network_malformed_and_missing_clock_values_are_unusable_and_labelled(tmp_path):
@@ -211,3 +212,105 @@ def test_server_network_malformed_and_missing_clock_values_are_unusable_and_labe
     assert s["overall"] == "unknown"
     assert s["readiness"]["operators"]["google"]["coverage_pct"] == 0.0
     assert s["clock_unusable_minutes"]["2026-11-03T14:05Z"]["gcp"] == "clock_unsynced"
+
+
+def _put(spool, rel, data, mtime):
+    LocalStore(spool).put(rel, data if isinstance(data, bytes) else to_jsonl(data))
+    _set_mtime(spool / rel, mtime)
+
+
+def test_uploader_stops_at_young_file_and_does_not_skip_past_it(tmp_path):
+    spool = tmp_path / "spool"
+    now = 1_800_000_000.0
+    r1, seq, h = _signed_minute("gcp", "2026-11-03T14:05Z", 0, "0" * 64)
+    r2, seq, h = _signed_minute("gcp", "2026-11-03T14:06Z", seq, h)
+    r3, seq, h = _signed_minute("gcp", "2026-11-03T14:07Z", seq, h)
+    _put(spool, "runs/gcp/2026-11-03/1405.jsonl", r1, now - 60)
+    _put(spool, "runs/gcp/2026-11-03/1406.jsonl", r2, now - 1)    # young
+    _put(spool, "runs/gcp/2026-11-03/1407.jsonl", r3, now - 60)   # older, but after the young file in the chain
+    remote = LocalStore(tmp_path / "r2")
+    n = drain_once("gcp", spool, remote, notify_fn=lambda s: True, now_fn=lambda: now)
+    assert n == 1
+    assert remote.get("runs/gcp/2026-11-03/1407.jsonl") is None
+    assert json.loads(remote.get("chains/gcp/head.json"))["seq"] == 2
+
+
+def test_uploader_chain_break_alerts_and_never_quarantines_following_files(tmp_path, capsys):
+    spool = tmp_path / "spool"
+    now = 1_800_000_000.0
+    r1, seq, h = _signed_minute("gcp", "2026-11-03T14:05Z", 0, "0" * 64)
+    # 1406 is missing -> real chain break; 1407 and 1408 follow it and must stay in place
+    r3, seq3, h3 = _signed_minute("gcp", "2026-11-03T14:07Z", seq + 2, "f" * 64)
+    r4, seq4, h4 = _signed_minute("gcp", "2026-11-03T14:08Z", seq3, h3)
+    _put(spool, "runs/gcp/2026-11-03/1405.jsonl", r1, now - 60)
+    _put(spool, "runs/gcp/2026-11-03/1407.jsonl", r3, now - 60)
+    _put(spool, "runs/gcp/2026-11-03/1408.jsonl", r4, now - 60)
+    remote = LocalStore(tmp_path / "r2")
+    n = drain_once("gcp", spool, remote, notify_fn=lambda s: True, now_fn=lambda: now)
+    err = capsys.readouterr().err
+    assert n == 1
+    assert "ALERT: gcp: chain break after seq 2" in err
+    assert (spool / "runs/gcp/2026-11-03/1407.jsonl").exists()
+    assert (spool / "runs/gcp/2026-11-03/1408.jsonl").exists()
+    assert not (spool / "quarantine").exists()
+    assert json.loads(remote.get("chains/gcp/head.json"))["seq"] == 2
+
+
+def test_uploader_quarantines_bad_signature_and_continues_if_chain_still_links(tmp_path):
+    from probe.chain import load_public, public_b64
+    spool = tmp_path / "spool"
+    now = 1_800_000_000.0
+    r1, seq, h = _signed_minute("gcp", "2026-11-03T14:05Z", 0, "0" * 64)
+    r2, seq, h = _signed_minute("gcp", "2026-11-03T14:06Z", seq, h)
+    bad = [dict(r) for r in r2]
+    bad[0]["latency_ms"] = 999   # content no longer matches hash/signature
+    _put(spool, "runs/gcp/2026-11-03/1405.jsonl", r1, now - 60)
+    _put(spool, "runs/gcp/2026-11-03/1406-3.jsonl", bad, now - 60)   # corrupt sibling
+    _put(spool, "runs/gcp/2026-11-03/1406.jsonl", r2, now - 60)
+    remote = LocalStore(tmp_path / "r2")
+    n = drain_once("gcp", spool, remote, notify_fn=lambda s: True, now_fn=lambda: now,
+                   pub=load_public(public_b64(KEY)))
+    assert n == 2
+    assert (spool / "quarantine/gcp/2026-11-03/1406-3.jsonl").exists()
+    assert json.loads(remote.get("chains/gcp/head.json"))["seq"] == 4
+
+
+def test_uploader_restart_rebuilds_confirmed_top_from_ledger(tmp_path):
+    spool = tmp_path / "spool"
+    now = 1_800_000_000.0
+    r1, seq, h = _signed_minute("gcp", "2026-11-03T14:05Z", 0, "0" * 64)
+    r2, seq, h = _signed_minute("gcp", "2026-11-03T14:06Z", seq, h)
+    _put(spool, "runs/gcp/2026-11-03/1405.jsonl", r1, now - 60)
+    _put(spool, "runs/gcp/2026-11-03/1406.jsonl", r2, now - 60)
+    remote = LocalStore(tmp_path / "r2")
+    assert drain_once("gcp", spool, remote, notify_fn=lambda s: True, now_fn=lambda: now) == 2
+    # Simulate restart with lost/stale state files: ledger is the source of truth.
+    (spool / "last_confirmed_top.gcp.json").unlink(missing_ok=True)
+    (spool / "last_confirmed_top.gcp.json").write_text(json.dumps({"seq": 0, "hash": "0" * 64, "at": None}))
+    r3, seq, h = _signed_minute("gcp", "2026-11-03T14:07Z", seq, h)
+    _put(spool, "runs/gcp/2026-11-03/1407.jsonl", r3, now - 30)
+    assert drain_once("gcp", spool, remote, notify_fn=lambda s: True, now_fn=lambda: now) == 1
+    assert json.loads(remote.get("chains/gcp/head.json"))["seq"] == 6
+    ledger = (spool / "uploaded.gcp.txt").read_text().split()
+    assert ledger == ["runs/gcp/2026-11-03/1405.jsonl", "runs/gcp/2026-11-03/1406.jsonl", "runs/gcp/2026-11-03/1407.jsonl"]
+
+
+def test_uploader_pruning_keeps_newest_uploaded_and_local_head(tmp_path):
+    spool = tmp_path / "spool"
+    now = 1_800_000_000.0
+    r1, seq, h = _signed_minute("gcp", "2026-11-03T14:05Z", 0, "0" * 64)
+    r2, seq2, h2 = _signed_minute("gcp", "2026-11-03T14:06Z", seq, h)
+    r3, seq3, h3 = _signed_minute("gcp", "2026-11-03T14:07Z", seq2, h2)
+    old = now - 9 * 86400
+    _put(spool, "runs/gcp/2026-11-03/1405.jsonl", r1, old)
+    _put(spool, "runs/gcp/2026-11-03/1406.jsonl", r2, old)
+    _put(spool, "runs/gcp/2026-11-03/1407.jsonl", r3, old)
+    # local head (runner) points at 1406
+    (spool / "chains/gcp").mkdir(parents=True, exist_ok=True)
+    (spool / "chains/gcp/head.json").write_text(json.dumps({"seq": seq2, "hash": h2, "at": "x"}))
+    remote = LocalStore(tmp_path / "r2")
+    assert drain_once("gcp", spool, remote, notify_fn=lambda s: True, now_fn=lambda: now) == 3
+    assert not (spool / "runs/gcp/2026-11-03/1405.jsonl").exists()
+    assert (spool / "runs/gcp/2026-11-03/1406.jsonl").exists()   # local head's file kept
+    assert (spool / "runs/gcp/2026-11-03/1407.jsonl").exists()   # newest uploaded kept
+    assert (spool / "chains/gcp/head.json").exists()

@@ -68,6 +68,8 @@ def round_counts_with_reasons(records: Iterable[dict], cfg: dict, region: Option
             continue
         if not is_voting_network(r["network"], cfg):
             continue                                          # reference or shadow network: recorded, never votes
+        if r.get("service") == "gap":
+            continue                                          # GAP_MARKER written by a server runner after a restart
         rounds[(r["minute"], r["network"], r.get("at", r["minute"]))][r["service"]] = r
     for (minute, net, _), res in rounds.items():
         ctl = res.get("control")

@@ -22,6 +22,11 @@ from .detect import DEFAULT_REGION, matches_target
 from .store import open_store, read_jsonl, to_jsonl
 
 
+def covered_minutes(records):
+    """Minutes that hold at least one real probe record. A minute holding only GAP_MARKER records is not covered."""
+    return {r["minute"] for r in records if r.get("service") != "gap"}
+
+
 def build_day(store, day: str, keys_dir: str, manifest_only: bool = False, region: str = DEFAULT_REGION) -> dict:
     networks = sorted({k.split("/")[1] for k in store.list("runs/") if k.split("/")[2] == day})
     manifest: Dict[str, object] = {"date": day, "region": region, "built_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "networks": {}}
@@ -33,7 +38,7 @@ def build_day(store, day: str, keys_dir: str, manifest_only: bool = False, regio
         pub_file = Path(keys_dir) / f"{net}.pub"
         problems = verify(recs, load_public(pub_file.read_text())) if pub_file.exists() else [f"no public key at {pub_file}"]
         target_recs = [r for r in recs if matches_target(r, region)]
-        minutes = sorted({r["minute"] for r in target_recs})
+        minutes = sorted(covered_minutes(target_recs))
         expected = 24 * 60
         have = set(minutes)
         start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc)

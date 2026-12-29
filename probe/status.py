@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from .chain import load_public, verify
+from .daily import covered_minutes
 from .detect import DEFAULT_REGION, detect, matches_target, minute_states, minute_voters, round_counts_with_reasons
 from .networks import is_voting_network, network_role, operator_of
 from .store import open_store, read_jsonl
@@ -92,7 +93,7 @@ def build(store, keys_dir: str, cfg: dict, hours: int = 24, now: Optional[dateti
         rs = [r for r in recs if r["network"] == net]
         pub = Path(keys_dir) / f"{net}.pub"
         problems = verify(chain_rs, load_public(pub.read_text())) if pub.exists() else [f"no public key for {net}"]
-        minutes = sorted({r["minute"] for r in rs})
+        minutes = sorted(covered_minutes(rs))
         gaps, prev = [], None
         for m in minutes:
             t = datetime.strptime(m, FMT)

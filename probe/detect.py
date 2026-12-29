@@ -18,9 +18,21 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
 FMT = "%Y-%m-%dT%H:%MZ"
+DEFAULT_REGION = "us-east-1"
 
 
-def round_counts(records: Iterable[dict], cfg: dict):
+def matches_target(record: dict, region: str = DEFAULT_REGION) -> bool:
+    """Return True if `record` belongs to `region`.
+
+    Old records that genuinely lack the `target` field are treated as us-east-1 only.
+    Records with an explicit `target` (including empty or None) must match `region` exactly.
+    """
+    if "target" not in record:
+        return region == DEFAULT_REGION
+    return record["target"] == region
+
+
+def round_counts(records: Iterable[dict], cfg: dict, region: Optional[str] = None):
     """Count checks per minute, network and service: ({minute: {network: {service: [failed, usable]}}}, minutes).
 
     A network's round counts only if its control check in the same round worked; a failure counts only if its kind
@@ -31,8 +43,11 @@ def round_counts(records: Iterable[dict], cfg: dict):
     fail_kinds = set(cfg.get("fail_kinds", ["server_error", "timeout", "network", "throttled"]))
     counts: Dict[str, Dict[str, Dict[str, List[int]]]] = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: [0, 0])))
     rounds = defaultdict(dict)                                # (minute, network, at) -> {service: record}
+    target_region = region or cfg.get("region", DEFAULT_REGION)
     reference = set(cfg.get("reference_networks", []))
     for r in records:
+        if not matches_target(r, target_region):
+            continue
         if r["network"] in reference:
             continue                                          # shown on the dashboard, never counted
         rounds[(r["minute"], r["network"], r.get("at", r["minute"]))][r["service"]] = r
@@ -85,7 +100,7 @@ def states_from_counts(counts: Dict[str, Dict[str, Dict[str, List[int]]]], minut
     return out
 
 
-def minute_states(records: Iterable[dict], cfg: dict) -> Dict[str, Dict[str, str]]:
+def minute_states(records: Iterable[dict], cfg: dict, region: Optional[str] = None) -> Dict[str, Dict[str, str]]:
     """{minute: {service: 'down' | 'up' | 'unknown'}}
 
     An operator fails a service when at least "window_fail_share" of its usable checks over the last
@@ -93,7 +108,7 @@ def minute_states(records: Iterable[dict], cfg: dict) -> Dict[str, Dict[str, str
     catches partial outages, where some calls still succeed, which a single-minute rule sees as flickering.
     Several checks a minute (probe.run --rounds) make that judgement much less noisy.
     """
-    counts, minutes = round_counts(records, cfg)
+    counts, minutes = round_counts(records, cfg, region=region)
     return states_from_counts(counts, minutes, cfg)
 
 
@@ -136,8 +151,8 @@ def events(states: Dict[str, Dict[str, str]], cfg: dict, key: Optional[str] = No
     return out
 
 
-def detect(records: Iterable[dict], cfg: dict) -> dict:
-    st = minute_states(list(records), cfg)
+def detect(records: Iterable[dict], cfg: dict, region: Optional[str] = None) -> dict:
+    st = minute_states(list(records), cfg, region=region)
     return {"rules": cfg["version"], "minutes": len(st), "region": events(st, cfg),
             "by_service": {s: events(st, cfg, s) for s in cfg["services"]}}
 

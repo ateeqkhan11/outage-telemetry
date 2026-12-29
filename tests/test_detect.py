@@ -78,3 +78,34 @@ def test_a_minute_nobody_probed_is_unknown_not_up():
     st = minute_states(rs, CFG)
     assert st[m(0)]["s3"] == "up"
     assert st[m(1)]["s3"] == "unknown"
+
+
+def test_other_regions_never_affect_us_east_1_states():
+    # us-east-1 is completely healthy; us-west-2 and eu-west-1 are 100% down across all operators.
+    east = [dict(r, target="us-east-1") for r in (recs("github", m(0)) + recs("cloudflare", m(0)))]
+    west = [dict(r, target="us-west-2") for r in (recs("github", m(0), s3=False, ec2=False) + recs("cloudflare", m(0), s3=False, ec2=False))]
+    eu = [dict(r, target="eu-west-1") for r in (recs("github", m(0), s3=False, dynamodb=False) + recs("cloudflare", m(0), s3=False, dynamodb=False))]
+    # Also include a minute that ONLY has us-west-2 and eu-west-1 records.
+    west_m1 = [dict(r, target="us-west-2") for r in (recs("github", m(1), s3=False) + recs("cloudflare", m(1), s3=False))]
+    eu_m1 = [dict(r, target="eu-west-1") for r in (recs("github", m(1), s3=False) + recs("cloudflare", m(1), s3=False))]
+    all_recs = east + west + eu + west_m1 + eu_m1
+
+    st_east = minute_states(all_recs, CFG)
+    assert list(st_east.keys()) == [m(0)]
+    assert all(st_east[m(0)][s] == "up" for s in CFG["services"])
+    assert detect(all_recs, CFG)["region"] == []
+
+    # Scoring us-west-2 explicitly sees the failure there, and ignores us-east-1.
+    st_west = minute_states(all_recs, CFG, region="us-west-2")
+    assert st_west[m(0)]["s3"] == "down"
+    assert st_west[m(1)]["s3"] == "down"
+
+
+def test_missing_target_field_is_us_east_1_only():
+    from probe.detect import matches_target
+    legacy = {"network": "github", "minute": m(0), "service": "s3", "ok": True}
+    assert matches_target(legacy, "us-east-1") is True
+    assert matches_target(legacy, "us-west-2") is False
+    assert matches_target({"target": None}, "us-east-1") is False
+    assert matches_target({"target": ""}, "us-east-1") is False
+    assert matches_target({"target": "eu-west-1"}, "us-east-1") is False

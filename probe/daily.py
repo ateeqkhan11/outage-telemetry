@@ -18,12 +18,13 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from .chain import load_public, verify
+from .detect import DEFAULT_REGION, matches_target
 from .store import open_store, read_jsonl, to_jsonl
 
 
-def build_day(store, day: str, keys_dir: str, manifest_only: bool = False) -> dict:
+def build_day(store, day: str, keys_dir: str, manifest_only: bool = False, region: str = DEFAULT_REGION) -> dict:
     networks = sorted({k.split("/")[1] for k in store.list("runs/") if k.split("/")[2] == day})
-    manifest: Dict[str, object] = {"date": day, "built_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "networks": {}}
+    manifest: Dict[str, object] = {"date": day, "region": region, "built_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "networks": {}}
     for net in networks:
         recs: List[dict] = []
         for k in store.list(f"runs/{net}/{day}/"):
@@ -31,7 +32,8 @@ def build_day(store, day: str, keys_dir: str, manifest_only: bool = False) -> di
         recs.sort(key=lambda r: r["seq"])
         pub_file = Path(keys_dir) / f"{net}.pub"
         problems = verify(recs, load_public(pub_file.read_text())) if pub_file.exists() else [f"no public key at {pub_file}"]
-        minutes = sorted({r["minute"] for r in recs})
+        target_recs = [r for r in recs if matches_target(r, region)]
+        minutes = sorted({r["minute"] for r in target_recs})
         expected = 24 * 60
         have = set(minutes)
         start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
@@ -70,9 +72,10 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--local", help="read and write this folder instead of R2")
     ap.add_argument("--copy-to", help="also copy daily/<date>/ into this folder (the workflow commits it)")
     ap.add_argument("--manifest-only", action="store_true", help="write only the manifest, not the combined daily files")
+    ap.add_argument("--region", default=DEFAULT_REGION, help="target region to score for daily coverage (default us-east-1)")
     a = ap.parse_args(argv)
     store = open_store(a.local)
-    m = build_day(store, a.date, a.keys, a.manifest_only)
+    m = build_day(store, a.date, a.keys, a.manifest_only, region=a.region)
     for net, s in m["networks"].items():
         print(f"{a.date} {net}: {s['records']} records, {s['minutes_covered']}/{s['minutes_in_day']} minutes, "
               f"longest gap {s['longest_gap_min']} min, chain {'valid' if s['chain_valid'] else 'INVALID'}")

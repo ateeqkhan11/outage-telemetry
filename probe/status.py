@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from .chain import load_public, verify
-from .detect import detect, minute_states
+from .detect import DEFAULT_REGION, detect, matches_target, minute_states
 from .store import open_store, read_jsonl
 
 FMT = "%Y-%m-%dT%H:%MZ"
@@ -78,16 +78,19 @@ def load_window(store, hours: int, now: datetime) -> List[dict]:
 
 def build(store, keys_dir: str, cfg: dict, hours: int = 24, now: Optional[datetime] = None) -> dict:
     now = now or datetime.now(timezone.utc)
-    recs = load_window(store, hours, now)
+    all_recs = load_window(store, hours, now)
+    target_region = cfg.get("region", DEFAULT_REGION)
+    recs = [r for r in all_recs if matches_target(r, target_region)]
     services = cfg["services"]
     reference = set(cfg.get("reference_networks", []))
-    nets = sorted({r["network"] for r in recs})
+    nets = sorted({r["network"] for r in all_recs})
 
     networks = {}
     for net in nets:
+        chain_rs = [r for r in all_recs if r["network"] == net]
         rs = [r for r in recs if r["network"] == net]
         pub = Path(keys_dir) / f"{net}.pub"
-        problems = verify(rs, load_public(pub.read_text())) if pub.exists() else [f"no public key for {net}"]
+        problems = verify(chain_rs, load_public(pub.read_text())) if pub.exists() else [f"no public key for {net}"]
         minutes = sorted({r["minute"] for r in rs})
         gaps, prev = [], None
         for m in minutes:

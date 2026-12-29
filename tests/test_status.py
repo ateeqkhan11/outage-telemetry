@@ -63,3 +63,33 @@ def test_status_file_withholds_the_call_until_coverage_is_met(tmp_path):
     assert s["can_decide"] is False
     assert s["readiness"]["reason"].startswith("Not enough data")
     assert s["networks"]["cloudflare"]["age_min"] <= 2 and s["networks"]["github"]["coverage_pct"] < 95
+
+
+def test_status_and_daily_ignore_other_regions(tmp_path):
+    from probe.daily import build_day
+    store = LocalStore(tmp_path)
+    mins = minutes(24)
+    for net in ("github", "cloudflare"):
+        east = [dict(r, target="us-east-1") for r in _records(net, mins)]
+        # Add failing us-west-2 and eu-west-1 records for every minute (must never affect us-east-1)
+        west = [dict(r, target="us-west-2", ok=(r["service"] == "control"),
+                     kind=("ok" if r["service"] == "control" else "server_error"))
+                for r in _records(net, mins, seq0=len(east) + 1)]
+        eu = [dict(r, target="eu-west-1", ok=(r["service"] == "control"),
+                   kind=("ok" if r["service"] == "control" else "timeout"))
+              for r in _records(net, mins, seq0=len(east) + len(west) + 1)]
+        store.put(f"runs/{net}/2026-11-22/all.jsonl", to_jsonl(east + west + eu))
+    s = build(store, str(tmp_path / "keys"), CFG, now=NOW)
+    assert s["overall"] == "up"
+    assert s["outages"] == []
+    assert all(s["services"][svc]["state"] == "up" for svc in CFG["services"])
+    assert all(s["services"][svc]["failed"] == 0 for svc in CFG["services"])
+
+    # Daily coverage for a day with only us-west-2 records must report 0 us-east-1 minutes covered.
+    store2 = LocalStore(tmp_path / "d2")
+    only_west = [dict(r, target="us-west-2", prev="0" * 64, hash="a" * 64) for r in _records("github", ["2026-11-22T10:00Z"])]
+    store2.put("runs/github/2026-11-22/1000.jsonl", to_jsonl(only_west))
+    m_east = build_day(store2, "2026-11-22", str(tmp_path / "keys"), region="us-east-1")
+    assert m_east["networks"]["github"]["minutes_covered"] == 0
+    m_west = build_day(store2, "2026-11-22", str(tmp_path / "keys"), region="us-west-2")
+    assert m_west["networks"]["github"]["minutes_covered"] == 1

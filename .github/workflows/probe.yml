@@ -60,6 +60,11 @@ jobs:
 
       - name: Probe to the data branch
         if: vars.STORAGE != 'r2'
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
         run: |
           # One long run that saves every 5 minutes while the probe keeps going (fix of 30 Nov 2026): 6-minute runs
           # spent ~1.5 of every ~7.5 minutes on checkout and saving with no probing, capping coverage near 75-80%.
@@ -76,12 +81,14 @@ jobs:
               done
               aws s3 cp --only-show-errors "s3://${{ vars.REF_BUCKET }}/chains/aws/head.json" store/chains/aws/head.json || true
             fi
-            # Sync recopies forks that prune already moved to archive/; drop those copies before prune and commit.
-            python scripts/drop_recopied_forks.py --store store --network aws || true
             if [ -n "${{ vars.CF_PROBE_URL }}" ]; then        # copy the Cloudflare probe's results (second operator)
               python scripts/pull_cloudflare.py --url "${{ vars.CF_PROBE_URL }}" --store store || echo "cloudflare pull failed"
             fi
-            for n in aws cloudflare; do python scripts/prune_forks.py --store store --network $n || true; done
+            # Pull shadow/voting VM networks from R2 (skips cleanly with exit 0 if R2 secrets are not set).
+            python scripts/pull_r2.py --store store --networks gcp,oracle-a,oracle-b || echo "r2 pull failed"
+            # Sync/pull can recopy forks that prune already moved to archive/; drop those copies before prune and commit.
+            for n in aws gcp oracle-a oracle-b; do python scripts/drop_recopied_forks.py --store store --network $n || true; done
+            for n in aws cloudflare gcp oracle-a oracle-b; do python scripts/prune_forks.py --store store --network $n || true; done
             python -m probe.status --local store --keys keys --config trigger_v1_rolling.json || echo "status build failed (probe data still saved)"
             bash scripts/data_branch.sh save store "probe github $(date -u +%Y-%m-%dT%H:%MZ)"
           }

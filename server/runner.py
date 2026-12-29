@@ -268,6 +268,7 @@ class Runner:
         self.buffers: Dict[str, List[dict]] = {}    # minute -> sealed records not yet written
         self.pending: List[str] = []                # closed minutes waiting to be written (disk full)
         self.gap_pending: Optional[dict] = None
+        self.gap_checked = False
         self.lock_fd: Optional[int] = None
         self.stop = False
         self.ready_sent = False
@@ -358,17 +359,17 @@ class Runner:
         self.control()
         synced, offset = self.clock_status()   # checked, but an unsynced clock never blocks start
         log(f"{self.network}: starting at seq {self.seq}; clock synced={synced} offset_ms={offset}")
-        self.plan_gap(self.clock())
         self.notify("READY=1")
         self.ready_sent = True
 
     # ---- gaps
 
-    def plan_gap(self, now: float) -> None:
+    def plan_gap(self, slot: float) -> None:
+        """Computed from the minute of the first new round, not from startup time."""
         if self.last_minute is None:
             return
         last = datetime.strptime(self.last_minute, "%Y-%m-%dT%H:%MZ").replace(tzinfo=timezone.utc).timestamp()
-        cur = minute_start(now)
+        cur = minute_start(slot)
         if cur - last >= 120:
             self.gap_pending = {
                 "gap_from": iso_minute(last + 60),
@@ -409,6 +410,9 @@ class Runner:
         return out
 
     def run_round(self, slot: float) -> None:
+        if self.rounds_run == 0 and not self.gap_checked:
+            self.gap_checked = True
+            self.plan_gap(slot)
         t_start = self.clock()
         clock = self.clock_status()
         minute = iso_minute(slot)

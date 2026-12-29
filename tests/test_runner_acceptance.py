@@ -445,3 +445,19 @@ def test_enospc_during_tmp_write_leaves_no_tmp(tmp_path, monkeypatch):
         rn.write_new(day / "1200.jsonl", b"data\n")
     monkeypatch.undo()
     assert not list(day.glob("*.tmp"))
+
+
+def test_gap_marker_uses_minute_of_first_resumed_round(tmp_path):
+    """SRE final QA item 9: restart at 12:01:59; the first new round is 12:02:00, so 12:01 is a missed minute."""
+    r = make(tmp_path)
+    r.start()
+    r.serve(max_rounds=6)
+    r.fc.t = T0 + 62
+    r.close_due(r.fc.t)
+    os.close(r.lock_fd)
+    r2 = make(tmp_path, t=T0 + 119)       # 12:01:59
+    run_rounds(r2, 1)
+    gaps = [x for _, rs in read_all(tmp_path / "spool") for x in rs if x["service"] == "gap"]
+    assert len(gaps) == 1
+    assert gaps[0]["minute"] == "2026-12-29T12:02Z"
+    assert gaps[0]["gap_from"] == "2026-12-29T12:01Z" and gaps[0]["gap_to"] == "2026-12-29T12:01Z"

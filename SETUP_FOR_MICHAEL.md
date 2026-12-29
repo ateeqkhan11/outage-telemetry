@@ -17,7 +17,7 @@ Most automation is on the `mike_multi_network` branch (including `server/runner.
 2. **Set a $1/month budget alert first:** Billing -> Budgets & alerts -> Create budget -> $1/month, email alerts at 50%, 90%, 100%.
 3. **Create the VM:** Compute Engine -> VM instances -> Create instance:
    - **Name:** `nimbus-probe-gcp`
-   - **Region / Zone:** `us-central1` (Iowa — never `us-west1`, which is in Oregon near AWS `us-west-2`).
+   - **Region / Zone:** `us-east1` (South Carolina).
    - **Machine type:** `e2-micro` (Always Free eligible).
    - **Boot disk:** Ubuntu 24.04 LTS, **Standard persistent disk** (30 GB max for Always Free — do **not** use the default Balanced persistent disk).
    - **Networking -> Network Service Tier:** **Standard** tier (do **not** use Premium tier; Standard keeps egress within the free allowance and exits Google's network closer to the VM).

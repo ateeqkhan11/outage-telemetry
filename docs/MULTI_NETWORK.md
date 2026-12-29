@@ -11,7 +11,7 @@ Quorum is counted by **independent company**, never by raw server count:
 | `github` | `microsoft` | Voter | GitHub Actions |
 | `cloudflare` | `cloudflare` | Voter | Cloudflare Workers |
 | `aws` | `aws` | Reference (never votes) | AWS Lambda (`us-west-2`) |
-| `gcp` | `google` | Shadow | Google Cloud `e2-micro` (`us-central1`) |
+| `gcp` | `google` | Shadow | Google Cloud `e2-micro` (`us-east1`, South Carolina) |
 | `oracle-a` | `oracle` | Shadow | Oracle Cloud `VM.Standard.E2.1.Micro` (Fault Domain 1) |
 | `oracle-b` | `oracle` | Shadow | Oracle Cloud `VM.Standard.E2.1.Micro` (Fault Domain 2) |
 

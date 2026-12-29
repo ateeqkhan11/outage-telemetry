@@ -1,5 +1,5 @@
 #cloud-config
-# Cloud-init user-data for Google Cloud e2-micro (us-central1, Standard persistent disk, Standard network tier).
+# Cloud-init user-data for Google Cloud e2-micro (us-east1, South Carolina, Standard persistent disk, Standard network tier).
 # Non-AWS DNS and scheduling; chrony uses Google's metadata NTP plus two independent public pools.
 # IMPORTANT: Replace REPO_REF below with the full 40-character commit SHA of the reviewed/merged
 # mike_multi_network commit before launching. Branch names (including main) are rejected.

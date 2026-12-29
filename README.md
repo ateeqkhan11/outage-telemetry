@@ -140,3 +140,15 @@ keys/                  public keys (commit) - never private ones
 - **Regional services only.** A single availability zone going down is planned for Q1.
 - **Each network sees one path to AWS.** It measures what a customer on that network would experience.
 - **Monitor the monitor.** If our own pipeline stops, the daily manifest shows it as gaps, never as AWS being down.
+
+## Probe locations and timeouts
+
+| Probe | Where it runs | Notes |
+|---|---|---|
+| GitHub Actions | GitHub-hosted runner | |
+| Cloudflare Worker | Cloudflare edge | |
+| AWS Lambda reference probe | AWS `us-west-2` | Reference only, never votes |
+| Google Cloud `gcp` | Google Cloud `us-east1` (South Carolina) | Shadow |
+| Oracle Cloud `oracle-a`, `oracle-b` | Oracle Cloud Phoenix (`us-phoenix-1`) or San Jose (`us-sanjose-1`), never Ashburn | Shadow |
+
+Timeouts for every probe check: connect timeout 3 s, read timeout 5 s, one attempt and no retries. The control check (a site outside AWS) has a 5 s timeout.

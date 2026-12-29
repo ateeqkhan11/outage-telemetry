@@ -17,6 +17,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
+from .networks import is_voting_network, operator_map
+
 FMT = "%Y-%m-%dT%H:%MZ"
 DEFAULT_REGION = "us-east-1"
 
@@ -44,12 +46,11 @@ def round_counts(records: Iterable[dict], cfg: dict, region: Optional[str] = Non
     counts: Dict[str, Dict[str, Dict[str, List[int]]]] = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: [0, 0])))
     rounds = defaultdict(dict)                                # (minute, network, at) -> {service: record}
     target_region = region or cfg.get("region", DEFAULT_REGION)
-    reference = set(cfg.get("reference_networks", []))
     for r in records:
         if not matches_target(r, target_region):
             continue
-        if r["network"] in reference:
-            continue                                          # shown on the dashboard, never counted
+        if not is_voting_network(r["network"], cfg):
+            continue                                          # reference or shadow network: recorded, never votes
         rounds[(r["minute"], r["network"], r.get("at", r["minute"]))][r["service"]] = r
     for (minute, net, _), res in rounds.items():
         ctl = res.get("control")
@@ -70,7 +71,7 @@ def round_counts(records: Iterable[dict], cfg: dict, region: Optional[str] = Non
 
 def states_from_counts(counts: Dict[str, Dict[str, Dict[str, List[int]]]], minutes: List[str], cfg: dict) -> Dict[str, Dict[str, str]]:
     """{minute: {service: 'down' | 'up' | 'unknown'}} from per-network counts (see round_counts)."""
-    ops = cfg["operators"]
+    ops = operator_map(cfg)
     by_op: Dict[str, Dict[str, Dict[str, List[int]]]] = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: [0, 0])))
     for minute, nets in counts.items():
         for net, svcs in nets.items():
@@ -170,3 +171,14 @@ def main(argv: Optional[List[str]] = None) -> None:
 
 if __name__ == "__main__":
     main()
+
+
+def minute_voters(records: Iterable[dict], cfg: dict, region: Optional[str] = None) -> Dict[str, List[str]]:
+    """Return {minute: [sorted company names with usable voting data]} so every minute records who voted."""
+    counts, minutes = round_counts(records, cfg, region=region)
+    ops = operator_map(cfg)
+    out: Dict[str, List[str]] = {}
+    for m in minutes:
+        voters = sorted({ops.get(net, net) for net in counts.get(m, {}) if counts[m][net]})
+        out[m] = voters
+    return out

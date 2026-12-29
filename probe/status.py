@@ -21,7 +21,8 @@ from pathlib import Path
 from typing import List, Optional
 
 from .chain import load_public, verify
-from .detect import DEFAULT_REGION, detect, matches_target, minute_states
+from .detect import DEFAULT_REGION, detect, matches_target, minute_states, minute_voters
+from .networks import is_voting_network, network_role, operator_of
 from .store import open_store, read_jsonl
 
 FMT = "%Y-%m-%dT%H:%MZ"
@@ -98,9 +99,11 @@ def build(store, keys_dir: str, cfg: dict, hours: int = 24, now: Optional[dateti
             if prev and (t - prev).total_seconds() > 60:
                 gaps.append(int((t - prev).total_seconds() // 60) - 1)
             prev = t
+        role = network_role(net, cfg)
         networks[net] = {
-            "operator": "reference (inside AWS, not counted)" if net in reference else cfg["operators"].get(net, net),
-            "counted": net not in reference,
+            "operator": "reference (inside AWS, not counted)" if role == "reference" else operator_of(net, cfg),
+            "role": role,
+            "counted": role == "voter",
             "last_minute": minutes[-1] if minutes else None,
             "age_min": int((now.replace(tzinfo=None) - datetime.strptime(minutes[-1], FMT)).total_seconds() // 60) if minutes else None,
             "coverage_pct": round(100 * len(minutes) / (hours * 60), 1),
@@ -113,13 +116,16 @@ def build(store, keys_dir: str, cfg: dict, hours: int = 24, now: Optional[dateti
             "started_by": rs[-1].get("started_by") if rs else None,
         }
 
-    counted = [r for r in recs if r["network"] not in reference]
+    counted = [r for r in recs if is_voting_network(r["network"], cfg)]
     states = minute_states(counted, cfg)
+    voters_by_min = minute_voters(counted, cfg)
     last_min = max(states) if states else None
-    operators = sorted({cfg["operators"].get(n, n) for n in nets if n not in reference})
+    voting_nets = sorted(n for n in nets if is_voting_network(n, cfg))
+    shadow_nets = sorted(n for n in nets if network_role(n, cfg) == "shadow")
+    operators = sorted({operator_of(n, cfg) for n in voting_nets})
     by_op = defaultdict(set)
     for r in counted:
-        by_op[cfg["operators"].get(r["network"], r["network"])].add(r["minute"])
+        by_op[operator_of(r["network"], cfg)].add(r["minute"])
     ready = readiness(by_op, now, cfg)
 
     svc_out = {}
@@ -171,8 +177,11 @@ def build(store, keys_dir: str, cfg: dict, hours: int = 24, now: Optional[dateti
                   "waiting_periods_min": cfg["waiting_periods_min"],
                   "coverage_rule": {**COVERAGE_DEFAULT, **{k: v for k, v in cfg.get("coverage_rule", {}).items() if k != "note"}}},
         "independent_operators": operators,
-        "shared_target_accounts": sorted({a for a in [networks[n].get("account") for n in nets if n not in reference]
-                                          if a and [networks[m].get("account") for m in nets if m not in reference].count(a) > 1}),
+        "voting_networks": voting_nets,
+        "shadow_networks": shadow_nets,
+        "last_minute_voters": voters_by_min.get(last_min, []) if last_min else [],
+        "shared_target_accounts": sorted({a for a in [networks[n].get("account") for n in voting_nets]
+                                          if a and [networks[m].get("account") for m in voting_nets].count(a) > 1}),
         "can_decide": len(operators) >= cfg["operators_required"] and ready["ok"],
         "readiness": ready,
         "overall": ("down" if last_min and any(states[last_min][s] == "down" for s in services)

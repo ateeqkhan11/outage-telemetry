@@ -109,3 +109,32 @@ def test_missing_target_field_is_us_east_1_only():
     assert matches_target({"target": None}, "us-east-1") is False
     assert matches_target({"target": ""}, "us-east-1") is False
     assert matches_target({"target": "eu-west-1"}, "us-east-1") is False
+
+
+def test_shadow_networks_do_not_vote_under_explicit_voting_list():
+    from probe.detect import minute_voters
+    multi = json.loads((Path(__file__).parent.parent / "trigger_v1_multi_network_draft.json").read_text())
+    # github and cloudflare are healthy; gcp, oracle-a, oracle-b all fail.
+    rs = (
+        recs("github", m(0))
+        + recs("cloudflare", m(0))
+        + recs("gcp", m(0), s3=False)
+        + recs("oracle-a", m(0), s3=False)
+        + recs("oracle-b", m(0), s3=False)
+    )
+    st = minute_states(rs, multi)
+    assert st[m(0)]["s3"] == "up"
+    assert minute_voters(rs, multi)[m(0)] == ["cloudflare", "microsoft"]
+
+    # If only cloudflare + gcp + oracle-a report (github missing), only 1 voting company is present -> unknown.
+    rs_one_voter = recs("cloudflare", m(0), s3=False) + recs("gcp", m(0), s3=False) + recs("oracle-a", m(0), s3=False)
+    assert minute_states(rs_one_voter, multi)[m(0)]["s3"] == "unknown"
+
+
+def test_oracle_a_and_oracle_b_pool_into_one_company_when_promoted():
+    multi = json.loads((Path(__file__).parent.parent / "trigger_v1_multi_network_draft.json").read_text())
+    promoted = dict(multi, voting_networks=["github", "cloudflare", "oracle-a", "oracle-b"],
+                    window_minutes=1, window_fail_share=1.0)
+    # oracle-a and oracle-b both fail, but cloudflare is healthy -> still only 1 failing company (oracle) -> up.
+    rs = recs("oracle-a", m(0), s3=False) + recs("oracle-b", m(0), s3=False) + recs("cloudflare", m(0))
+    assert minute_states(rs, promoted)[m(0)]["s3"] == "up"

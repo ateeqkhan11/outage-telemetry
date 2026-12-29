@@ -93,3 +93,28 @@ def test_status_and_daily_ignore_other_regions(tmp_path):
     assert m_east["networks"]["github"]["minutes_covered"] == 0
     m_west = build_day(store2, "2026-11-22", str(tmp_path / "keys"), region="us-west-2")
     assert m_west["networks"]["github"]["minutes_covered"] == 1
+
+
+def test_status_records_shadow_networks_without_voting(tmp_path):
+    multi = json.loads((Path(__file__).parent.parent / "trigger_v1_multi_network_draft.json").read_text())
+    store = LocalStore(tmp_path)
+    mins = minutes(24)
+    for net in ("github", "cloudflare"):
+        store.put(f"runs/{net}/2026-11-22/all.jsonl", to_jsonl([dict(r, target="us-east-1") for r in _records(net, mins)]))
+    # gcp and oracle-a/oracle-b report 100% failure, but are shadow -> must not affect state or readiness.
+    for net in ("gcp", "oracle-a", "oracle-b"):
+        bad = [dict(r, target="us-east-1", ok=(r["service"] == "control"),
+                    kind=("ok" if r["service"] == "control" else "server_error"))
+               for r in _records(net, mins)]
+        store.put(f"runs/{net}/2026-11-22/all.jsonl", to_jsonl(bad))
+    s = build(store, str(tmp_path / "keys"), multi, now=NOW)
+    assert s["overall"] == "up"
+    assert s["can_decide"] is True
+    assert s["voting_networks"] == ["cloudflare", "github"]
+    assert s["shadow_networks"] == ["gcp", "oracle-a", "oracle-b"]
+    assert s["independent_operators"] == ["cloudflare", "microsoft"]
+    assert s["last_minute_voters"] == ["cloudflare", "microsoft"]
+    assert s["networks"]["gcp"]["role"] == "shadow" and s["networks"]["gcp"]["counted"] is False
+    assert s["networks"]["gcp"]["operator"] == "google" and s["networks"]["gcp"]["coverage_pct"] >= 95
+    assert s["networks"]["oracle-a"]["operator"] == "oracle" and s["networks"]["oracle-a"]["role"] == "shadow"
+    assert s["networks"]["oracle-b"]["operator"] == "oracle" and s["networks"]["oracle-b"]["role"] == "shadow"

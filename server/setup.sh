@@ -4,8 +4,8 @@
 #   sudo bash server/setup.sh <network-id>    # e.g. gcp, oracle-a, or oracle-b
 #
 # Generates the Ed25519 signing key ON THIS SERVER so the private key never leaves the VM.
-# Does NOT enable services until /etc/nimbus-probe/env passes validation, and leaves
-# nimbus-probe.service disabled until server/runner.py is approved and present.
+# Does NOT enable services until /etc/nimbus-probe/env passes validation; once it passes,
+# nimbus-uploader.service and nimbus-probe.service are enabled and started.
 set -euo pipefail
 
 NETWORK="${1:-}"
@@ -134,11 +134,11 @@ if validate_env; then
   systemctl enable --now nimbus-uploader.service
   echo "Env validated: nimbus-uploader.service enabled and started."
   if [ -f "$INSTALL_DIR/repo/server/runner.py" ]; then
-    echo "NOTE: server/runner.py is present; enable nimbus-probe.service explicitly once public key is committed:"
-    echo "  sudo systemctl enable --now nimbus-probe.service nimbus-uploader.service"
+    systemctl enable --now nimbus-probe.service
+    echo "Env validated: nimbus-probe.service enabled and started."
   else
     systemctl disable nimbus-probe.service 2>/dev/null || true
-    echo "NOTE: nimbus-probe.service left DISABLED because server/runner.py is pending approval."
+    echo "NOTE: nimbus-probe.service left DISABLED because server/runner.py is missing."
   fi
 else
   systemctl disable nimbus-probe.service nimbus-uploader.service 2>/dev/null || true

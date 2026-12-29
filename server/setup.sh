@@ -186,6 +186,8 @@ else
 fi
 
 echo
+echo "REQUIRED before the 14-day shadow clock starts: enable and configure the dead-man check for $NETWORK (SETUP_FOR_MICHAEL.md, Step 6)."
+echo
 echo "=== COMMIT THIS PUBLIC KEY TO keys/${NETWORK}.pub ==="
 echo "$PUB_KEY"
 echo

@@ -7,6 +7,7 @@ Most automation is on the `mike_multi_network` branch (including `server/runner.
 1. Confirm Ateeq's live deploy of `nimbus-app` (`3f067f9`) and start the `us-east-1` clean-data clock first.
 2. Complete the `nimbus-app` `mike_region_filter` branch on your Mac before enabling any region beyond `us-east-1`.
 3. Provision GCP and Oracle VMs in **shadow mode** (`PROBE_REGIONS=us-east-1`).
+4. **Required before the 14-day shadow clock starts:** enable and configure the dead-man check (Step 6). The 14-day shadow period for a VM network does not start until the dead-man is deployed, enabled and configured for that network.
 
 ---
 
@@ -84,10 +85,11 @@ On each VM (`gcp`, `oracle-a`, `oracle-b`):
 
 ---
 
-## Step 6: Turn On Dead-Man Monitoring for Each VM (once it is running)
+## Step 6: Enable and Configure the Dead-Man Check (required before the 14-day shadow clock starts)
 
-The dead-man check (code only, not deployed) ignores a VM network until it has a `start_date`.
+This step is **required**, not optional: do it before counting any day of a VM network's 14-day shadow period. The dead-man check ignores a VM network until it has a `start_date`.
 1. After `gcp`, `oracle-a`, or `oracle-b` is running and uploading, note that day's UTC date.
 2. In `workers/wrangler.toml`, set that network's `start_date` in `DEADMAN_MONITORED_JSON` (for example `"gcp":{"start_date":"2027-01-10","max_age_s":300}`).
 3. Set `DEADMAN_HEADS_BASE_URL` to the raw URL of the data branch, bind `PROBE_R2`, and set the `DEADMAN_WEBHOOK_URL` and `DEADMAN_TOKEN` secrets.
-4. Deploying the Worker is a separate decision; nothing here deploys it.
+4. Deploy the Worker with `DEADMAN_ENABLED = "1"` and confirm `GET /deadman` (with the bearer token) reports the network. Record the date this is done; the 14-day shadow clock for that network starts no earlier than this date.
+5. Deploying is your action; nothing in this repo deploys it automatically.

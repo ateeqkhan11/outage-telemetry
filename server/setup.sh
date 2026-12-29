@@ -133,12 +133,24 @@ echo "[7/7] Checking env validation before enabling services..."
 if validate_env; then
   systemctl enable --now nimbus-uploader.service
   echo "Env validated: nimbus-uploader.service enabled and started."
-  if [ -f "$INSTALL_DIR/repo/server/runner.py" ]; then
-    systemctl enable --now nimbus-probe.service
-    echo "Env validated: nimbus-probe.service enabled and started."
-  else
+  PUB_IN_REPO="$REPO_SRC/keys/$NETWORK.pub"
+  if [ ! -f "$INSTALL_DIR/repo/server/runner.py" ]; then
     systemctl disable nimbus-probe.service 2>/dev/null || true
     echo "NOTE: nimbus-probe.service left DISABLED because server/runner.py is missing."
+  elif [ -f "$PUB_IN_REPO" ] && [ "$(tr -d '[:space:]' < "$PUB_IN_REPO")" = "$PUB_KEY" ]; then
+    systemctl enable --now nimbus-probe.service
+    echo "Public key confirmed: keys/$NETWORK.pub matches this VM's key. nimbus-probe.service enabled and started."
+  else
+    systemctl disable --now nimbus-probe.service 2>/dev/null || true
+    echo
+    echo "nimbus-probe.service NOT enabled: keys/$NETWORK.pub in the checked-out repo is missing or does not match this VM's public key."
+    echo "Records must not be signed by a key that is not published. Do this first:"
+    echo "  1. Commit this public key to keys/$NETWORK.pub (and the provenance row below) in the repo checkout used for this VM."
+    echo "  2. Copy the updated checkout to this VM and re-run: sudo bash server/setup.sh $NETWORK"
+    echo
+    echo "=== COMMIT THIS PUBLIC KEY TO keys/$NETWORK.pub ==="
+    echo "$PUB_KEY"
+    exit 1
   fi
 else
   systemctl disable nimbus-probe.service nimbus-uploader.service 2>/dev/null || true

@@ -1,9 +1,13 @@
-"""Tests for the spool uploader and chrony clock-sync filtering in probe.detect.
+"""Tests for the hardened spool uploader and chrony clock-sync filtering in probe.detect.
 
 Note: server/runner.py tests will be enabled once server/runner.py is approved and added.
 """
 import base64
 import json
+import os
+from collections import namedtuple
+
+import pytest
 
 from probe.chain import load_private, seal
 from probe.detect import round_counts
@@ -11,6 +15,7 @@ from probe.store import LocalStore, to_jsonl
 from server.uploader import drain_once
 
 KEY = load_private(base64.b64encode(bytes(range(32))).decode())
+Usage = namedtuple("Usage", ["total", "used", "free"])
 
 
 def _signed_minute(network, minute, seq0, prev):
@@ -30,6 +35,10 @@ def _signed_minute(network, minute, seq0, prev):
         h = r["hash"]
         recs.append(r)
     return recs, seq, h
+
+
+def _set_mtime(path, ts):
+    os.utime(path, (ts, ts))
 
 
 def test_unsynced_or_drifted_clock_marks_round_unusable():
@@ -52,42 +61,96 @@ def test_unsynced_or_drifted_clock_marks_round_unusable():
     assert counts3["2026-11-03T14:05Z"]["oracle-a"]["s3"] == [0, 1]
 
 
-def test_uploader_drains_in_order_and_retries_safely(tmp_path):
+def test_uploader_no_r2_reads_retries_head_and_handles_create_only(tmp_path):
     spool = tmp_path / "spool"
     local = LocalStore(spool)
+    now = 1_800_000_000.0
     r1, seq, h = _signed_minute("gcp", "2026-11-03T14:05Z", 0, "0" * 64)
     r2, seq, h = _signed_minute("gcp", "2026-11-03T14:06Z", seq, h)
     local.put("runs/gcp/2026-11-03/1405.jsonl", to_jsonl(r1))
     local.put("runs/gcp/2026-11-03/1406.jsonl", to_jsonl(r2))
+    _set_mtime(spool / "runs/gcp/2026-11-03/1405.jsonl", now - 20)
+    _set_mtime(spool / "runs/gcp/2026-11-03/1406.jsonl", now - 20)
 
     remote = LocalStore(tmp_path / "r2")
+    # Pre-seed identical bytes for 1405.jsonl -> create-only upload must treat identical bytes as success
+    remote.put("runs/gcp/2026-11-03/1405.jsonl", to_jsonl(r1))
 
-    class FlakyStore:
+    class WriteOnlyFlakyHeadStore:
         def __init__(self, inner):
             self.inner = inner
-            self.calls = 0
+            self.head_attempts = 0
 
         def get(self, k):
-            return self.inner.get(k)
+            raise AssertionError("uploader must never read from R2")
+
+        def put_if_absent(self, k, data):
+            return self.inner.put_if_absent(k, data)
 
         def put(self, k, data):
-            self.calls += 1
-            if self.calls == 2:
-                raise RuntimeError("transient R2 503")
+            if k.endswith("head.json"):
+                self.head_attempts += 1
+                if self.head_attempts == 1:
+                    raise RuntimeError("transient R2 head write failure")
             self.inner.put(k, data)
 
-    flaky = FlakyStore(remote)
-    try:
-        drain_once("gcp", spool, flaky, notify_fn=lambda s: True)
-        assert False, "expected transient failure on second file"
-    except RuntimeError:
-        pass
-    assert len(remote.list("runs/gcp/")) == 1
+    store = WriteOnlyFlakyHeadStore(remote)
+    with pytest.raises(RuntimeError, match="head write failure"):
+        drain_once("gcp", spool, store, notify_fn=lambda s: True, now_fn=lambda: now)
+    # Both minute files were uploaded and recorded, head failed once
+    assert len(remote.list("runs/gcp/")) == 2
     assert remote.get("chains/gcp/head.json") is None
 
-    n = drain_once("gcp", spool, flaky, notify_fn=lambda s: True)
-    assert n == 1
-    assert len(remote.list("runs/gcp/")) == 2
+    # Next pass has 0 new minute files, but retries and completes the failed head write!
+    n = drain_once("gcp", spool, store, notify_fn=lambda s: True, now_fn=lambda: now)
+    assert n == 0
     head = json.loads(remote.get("chains/gcp/head.json"))
     assert head["seq"] == 4
-    assert drain_once("gcp", spool, flaky, notify_fn=lambda s: True) == 0
+
+
+def test_uploader_skips_fresh_files_quarantines_corrupt_prunes_old_and_warns_disk(tmp_path, capsys):
+    spool = tmp_path / "spool"
+    local = LocalStore(spool)
+    now = 1_800_000_000.0
+
+    r1, seq, h = _signed_minute("gcp", "2026-11-03T14:05Z", 0, "0" * 64)
+    r2, seq, h = _signed_minute("gcp", "2026-11-03T14:06Z", seq, h)
+    # 1405 is old (>7d) and valid -> uploaded then pruned
+    p1 = spool / "runs/gcp/2026-11-03/1405.jsonl"
+    local.put("runs/gcp/2026-11-03/1405.jsonl", to_jsonl(r1))
+    _set_mtime(p1, now - 8 * 86400)
+
+    # 1405b is corrupt JSON -> quarantined, must NOT block 1406
+    p_bad = spool / "runs/gcp/2026-11-03/1405b.jsonl"
+    local.put("runs/gcp/2026-11-03/1405b.jsonl", b"{not-json\n")
+    _set_mtime(p_bad, now - 60)
+
+    # 1406 is fresh (2s old) -> skipped for now and MUST NOT be pruned
+    p2 = spool / "runs/gcp/2026-11-03/1406.jsonl"
+    local.put("runs/gcp/2026-11-03/1406.jsonl", to_jsonl(r2))
+    _set_mtime(p2, now - 2)
+
+    remote = LocalStore(tmp_path / "r2")
+    n = drain_once(
+        "gcp", spool, remote,
+        notify_fn=lambda s: True,
+        now_fn=lambda: now,
+        disk_usage_fn=lambda _: Usage(total=100, used=85, free=15),
+    )
+    err_out = capsys.readouterr().err
+    assert n == 1
+    assert "WARNING: spool disk usage at 85.0%" in err_out
+    assert "ALERT: quarantined corrupt spool file" in err_out
+    assert (spool / "quarantine/gcp/2026-11-03/1405b.jsonl").exists()
+    assert not p1.exists()  # confirmed uploaded and >7d -> pruned
+    assert p2.exists()      # fresh & not uploaded -> kept!
+
+    # Advance clock 10s -> 1406 is now >5s old, links cleanly to 1405, and uploads
+    n2 = drain_once(
+        "gcp", spool, remote,
+        notify_fn=lambda s: True,
+        now_fn=lambda: now + 10,
+        disk_usage_fn=lambda _: Usage(total=100, used=10, free=90),
+    )
+    assert n2 == 1
+    assert json.loads(remote.get("chains/gcp/head.json"))["seq"] == 4

@@ -29,6 +29,15 @@ class LocalStore:
         tmp.write_bytes(data)
         tmp.replace(p)
 
+    def put_if_absent(self, key: str, data: bytes) -> bool:
+        p = self.root / key
+        if p.exists():
+            if p.read_bytes() == data:
+                return True
+            raise FileExistsError(f"{key} already exists with different bytes")
+        self.put(key, data)
+        return True
+
     def list(self, prefix: str) -> List[str]:
         base = self.root / prefix
         if not base.exists():
@@ -55,6 +64,26 @@ class R2Store:
 
     def put(self, key: str, data: bytes) -> None:
         self.s3.put_object(Bucket=self.bucket, Key=key, Body=data)
+
+    def put_if_absent(self, key: str, data: bytes) -> bool:
+        """Create-only upload using If-None-Match: *. Treats identical existing bytes as success."""
+        import hashlib
+        from botocore.exceptions import ClientError
+
+        try:
+            self.s3.put_object(Bucket=self.bucket, Key=key, Body=data, IfNoneMatch="*")
+            return True
+        except ClientError as e:
+            code = e.response.get("Error", {}).get("Code", "")
+            status = e.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if code in ("PreconditionFailed", "ConditionalRequestConflict") or status in (409, 412):
+                expected_etag = hashlib.md5(data).hexdigest()
+                head = self.s3.head_object(Bucket=self.bucket, Key=key)
+                remote_etag = (head.get("ETag") or "").strip('"')
+                if remote_etag == expected_etag:
+                    return True
+                raise FileExistsError(f"{key} already exists in R2 with different bytes (etag {remote_etag} != {expected_etag})") from e
+            raise
 
     def list(self, prefix: str) -> List[str]:
         keys, token = [], None

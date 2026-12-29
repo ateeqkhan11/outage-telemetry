@@ -131,4 +131,18 @@ assert.equal(n1.alert_delivered, false);
 assert.equal(n2.transitions.length, 1); // still pending -> retried
 assert.ok(errs.some((e) => e.includes("DEADMAN_WEBHOOK_URL is not configured")));
 
+// 7. A quarantined upload raises the dead-man alert immediately, even while the head is fresh.
+resetMemoryState();
+fakeR2.data["chains/gcp/head.json"] = JSON.stringify({ seq: 101, hash: "def", at: "2026-12-29T12:09:50.000Z" });
+fakeR2.data["chains/gcp/upload_alert.json"] = JSON.stringify({
+  active: true, file: "runs/gcp/2026-12-29/1209.jsonl", reason: "empty file",
+});
+const integrity = await checkDeadman(env, now, fakeFetch, { sendAlert: true });
+assert.equal(integrity.networks.gcp.stale, true);
+assert.match(integrity.networks.gcp.reason, /uploader quarantined corrupt file/);
+assert.equal(integrity.alert_delivered, true);
+delete fakeR2.data["chains/gcp/upload_alert.json"];
+const cleared = await checkDeadman(env, now, fakeFetch, { sendAlert: true });
+assert.equal(cleared.networks.gcp.stale, false);
+
 console.log("deadman test passed");

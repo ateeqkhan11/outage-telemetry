@@ -69,6 +69,28 @@ async function readHead(net, env, fetchImpl) {
   return null;
 }
 
+async function readUploadAlert(net, env, fetchImpl) {
+  // Only VM spool uploaders write these alerts.
+  if (!["gcp", "oracle-a", "oracle-b"].includes(net)) return null;
+  const key = `chains/${net}/upload_alert.json`;
+  if (env.PROBE_R2 && typeof env.PROBE_R2.get === "function") {
+    const obj = await env.PROBE_R2.get(key);
+    if (obj) return JSON.parse(await obj.text());
+    return null;
+  }
+  if (env.DEADMAN_HEADS_BASE_URL) {
+    const base = env.DEADMAN_HEADS_BASE_URL.replace(/\/+$/, "");
+    const r = await fetchImpl(`${base}/${key}`, {
+      headers: { "User-Agent": "outage-telemetry-deadman" },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (r.ok) return await r.json();
+    if (r.status === 404) return null;
+    throw new Error(`HTTP ${r.status}`);
+  }
+  return null;
+}
+
 function normalizeState(raw) {
   const out = {};
   for (const [net, v] of Object.entries(raw || {})) {
@@ -169,7 +191,14 @@ export async function checkDeadman(env, now = new Date(), fetchImpl = fetch, opt
         seq: head.seq ?? null,
         reason: isStale ? `silent for ${ageS}s (> ${maxAgeS}s)` : null,
       };
-      if (isStale) stale.push(net);
+      const uploadAlert = await readUploadAlert(net, env, fetchImpl);
+      if (uploadAlert && uploadAlert.active) {
+        const reason = `uploader quarantined corrupt file ${uploadAlert.file}: ${uploadAlert.reason}`;
+        report[net].stale = true;
+        report[net].reason = isStale ? `${report[net].reason}; ${reason}` : reason;
+        report[net].upload_alert = uploadAlert;
+      }
+      if (report[net].stale) stale.push(net);
     } catch (e) {
       report[net] = { stale: true, age_s: null, max_age_s: maxAgeS, last_at: null, reason: `check error: ${e.message || e}` };
       stale.push(net);

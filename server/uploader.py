@@ -10,8 +10,11 @@ Safety properties:
     write is retried on the next pass).
   - Uploads minute files create-only (If-None-Match: *), treating identical bytes already present as success.
   - Stops the pass at the first file that is younger than 5 seconds (never skips past it).
-  - Quarantines only a file that is itself corrupt JSON or fails its signature/hash. A real chain break
-    stops the pass with an ALERT and never quarantines the files after the break.
+  - Quarantines only a file that is itself corrupt JSON or fails its signature/hash, and writes a durable
+    gap/alert marker locally and to R2 (chains/<net>/upload_alert.json), which the dead-man check reports.
+    Later valid files after such a break are uploaded unchanged to recovery/<net>/..., following their own
+    prev/seq links. The canonical head never advances across the break. A chain break without a quarantined
+    file stops the pass with an ALERT. Files after a break are never quarantined for that break.
   - fsyncs the append-only upload ledger on every confirmed file.
   - Prunes local spool files confirmed uploaded and older than 7 days, always keeping the newest uploaded
     file and the local head; warns at >=80% disk usage; never deletes anything not yet confirmed uploaded.
@@ -19,6 +22,7 @@ Safety properties:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -105,21 +109,144 @@ def _read_json(path: Path) -> Optional[dict]:
 
 
 def _signature_problem(seg: Segment, pub) -> Optional[str]:
-    if pub is None or not seg.ok:
+    if not seg.ok:
         return None
-    problems = verify(seg.records, pub)
+    for r in seg.records:
+        if not isinstance(r.get("hash"), str) or not isinstance(r.get("prev"), str):
+            return "record hash or prev is not a string"
+    if pub is None:
+        return None
+    try:
+        problems = verify(seg.records, pub)
+    except (TypeError, ValueError, AttributeError) as e:
+        return f"record cannot be checked: {e}"
     # Link problems against the previous file are chain questions, not corruption of this file.
     bad = [p for p in problems if "does not link" not in p and "sequence jumps" not in p]
     return "; ".join(bad[:3]) if bad else None
+
+
+def _json_bytes(obj: dict) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _put_new(remote_store, key: str, data: bytes) -> None:
+    if hasattr(remote_store, "put_if_absent"):
+        remote_store.put_if_absent(key, data)
+    else:
+        remote_store.put(key, data)
+
+
+def _write_alert_marker(spool_dir: Path, network: str, file_path: Path, rel: str, reason: str) -> dict:
+    try:
+        raw = file_path.read_bytes()
+    except OSError:
+        raw = b""
+    digest = hashlib.sha256(raw).hexdigest()
+    ident = hashlib.sha256((rel + "\0" + digest).encode("utf-8")).hexdigest()[:24]
+    marker: dict = {
+        "type": "UPLOAD_GAP_ALERT", "id": ident, "network": network, "file": rel,
+        "reason": reason, "sha256": digest, "first_seq": None, "last_seq": None,
+    }
+    seg = parse_segment(file_path, rel)
+    if seg.ok:
+        marker["first_seq"] = int(seg.first["seq"])
+        marker["last_seq"] = int(seg.last["seq"])
+    path = spool_dir / "upload_alerts" / network / f"{ident}.json"
+    if not path.exists():
+        _write_json_fsync(path, marker)
+    return marker
 
 
 def _quarantine(spool_dir: Path, network: str, file_path: Path, reason: str) -> Path:
     q_dir = spool_dir / "quarantine" / network / file_path.parent.name
     q_dir.mkdir(parents=True, exist_ok=True)
     dest = q_dir / file_path.name
+    rel = file_path.relative_to(spool_dir).as_posix()
+    # Durable marker first: a crash before or after the move still leaves the alert.
+    _write_alert_marker(spool_dir, network, file_path, rel, reason)
+    if dest.exists():
+        try:
+            same = dest.read_bytes() == file_path.read_bytes()
+        except OSError:
+            same = False
+        if not same:
+            n = 1
+            while (q_dir / f"{file_path.name}.{n}").exists():
+                n += 1
+            dest = q_dir / f"{file_path.name}.{n}"
     shutil.move(str(file_path), str(dest))
     print(f"ALERT: quarantined corrupt spool file {file_path} -> {dest} ({reason})", file=sys.stderr, flush=True)
     return dest
+
+
+def _load_alerts(spool_dir: Path, network: str) -> List[dict]:
+    q_root = spool_dir / "quarantine" / network
+    m_root = spool_dir / "upload_alerts" / network
+    migrated = spool_dir / f"quarantine_alerts_migrated.{network}"
+    if q_root.exists() and not migrated.exists():
+        # Files quarantined by an older uploader have no marker yet.
+        known = set()
+        if m_root.exists():
+            for p in m_root.glob("*.json"):
+                known.add(json.loads(p.read_text(encoding="utf-8"))["file"])
+        for q in sorted(q_root.glob("*/*")):
+            if q.is_file():
+                name = q.name
+                if ".jsonl." in name:
+                    name = name.split(".jsonl.")[0] + ".jsonl"
+                rel = f"runs/{network}/{q.parent.name}/{name}"
+                if rel not in known:
+                    _write_alert_marker(spool_dir, network, q, rel, "quarantined corrupt spool file")
+                    known.add(rel)
+        migrated.touch()
+    if not m_root.exists():
+        return []
+    return [json.loads(p.read_text(encoding="utf-8")) for p in sorted(m_root.glob("*.json"))]
+
+
+def _publish_alerts(spool_dir: Path, network: str, remote_store, alerts: List[dict]) -> None:
+    if not alerts:
+        return
+    sent_path = spool_dir / f"upload_alerts_sent.{network}.txt"
+    sent = set(_load_uploaded_order(sent_path))
+    pending = [a for a in alerts if a["id"] not in sent]
+    if not pending:
+        return
+    for a in pending:
+        _put_new(remote_store, f"recovery/{network}/_alerts/{a['id']}.json", _json_bytes(a))
+    # Sticky current alert read by workers/src/deadman.js. Stays until an operator resolves and removes it.
+    latest = pending[-1]
+    remote_store.put(f"chains/{network}/upload_alert.json", _json_bytes({
+        "type": "UPLOAD_GAP_ALERT", "network": network, "active": True,
+        "file": latest["file"], "reason": latest["reason"], "id": latest["id"],
+        "quarantined_count": len(alerts),
+    }))
+    for a in pending:
+        _record_uploaded(sent_path, a["id"])
+
+
+def _minute_of_rel(rel: str) -> Optional[str]:
+    parts = rel.split("/")
+    if len(parts) == 4 and len(parts[3]) >= 4 and parts[3][:4].isdigit():
+        return f"{parts[2]}T{parts[3][:2]}:{parts[3][2:4]}"
+    return None
+
+
+def _explains_break(alert: dict, tip: Optional[dict], seg: Segment) -> bool:
+    """Whether a quarantined file lies between the current upload position and a later valid file."""
+    tip_seq = int(tip["seq"]) if tip else 0
+    first = int(seg.first["seq"])
+    if alert.get("first_seq") is not None and alert.get("last_seq") is not None:
+        if int(alert["last_seq"]) > tip_seq and int(alert["first_seq"]) < first:
+            return True
+    cm = _minute_of_rel(str(alert.get("file", "")))
+    sm = str(seg.first.get("minute") or seg.first.get("at") or "")[:16]
+    if cm is None or not sm:
+        return False
+    tm = str(tip.get("at") or "")[:16] if tip else ""
+    if tm and cm <= tm:
+        return False
+    return cm <= sm
 
 
 def _check_disk_usage(spool_dir: Path, disk_usage_fn=shutil.disk_usage) -> float:
@@ -162,13 +289,19 @@ def prune_old_uploaded(
     uploaded_order: List[str],
     now: float,
     max_age_s: float = PRUNE_AGE_S,
+    recovered: Optional[List[str]] = None,
 ) -> int:
     """Delete confirmed-uploaded spool files older than max_age_s, keeping the newest uploaded file and local head."""
     spool_dir = Path(spool_dir)
     runs_root = spool_dir / "runs" / network
-    if not runs_root.exists() or not uploaded_order:
+    recovered = recovered or []
+    if not runs_root.exists() or not (uploaded_order or recovered):
         return 0
-    keep: Set[str] = {uploaded_order[-1]}                     # newest uploaded file (ledger order)
+    keep: Set[str] = set()
+    if uploaded_order:
+        keep.add(uploaded_order[-1])                          # newest uploaded file (ledger order)
+    if recovered:
+        keep.add(recovered[-1])                               # newest recovery upload
     head_path = spool_dir / "chains" / network / "head.json"  # local head written by the runner: never deleted
     if head_path.exists():
         try:
@@ -190,7 +323,7 @@ def prune_old_uploaded(
                 s = parse_segment(f, f.relative_to(spool_dir).as_posix())
                 if s.ok and s.last.get("hash") == head_hash:
                     keep.add(s.rel)
-    done = set(uploaded_order)
+    done = set(uploaded_order) | set(recovered)
     removed = 0
     for f in sorted(runs_root.glob("*/*.jsonl")):
         rel = f.relative_to(spool_dir).as_posix()
@@ -237,11 +370,15 @@ def drain_once(
     top_state_path = spool_dir / f"last_confirmed_top.{network}.json"
 
     uploaded_order = _load_uploaded_order(ledger)
-    done = set(uploaded_order)
+    recovery_ledger = spool_dir / f"recovered.{network}.txt"
+    recovery_order = _load_uploaded_order(recovery_ledger)
+    recovery_top_path = spool_dir / f"last_recovery_top.{network}.json"
+    done = set(uploaded_order) | set(recovery_order)
 
     # Pending queue: only files not yet in the ledger are read and verified, each once per pass.
     # Already-uploaded files are not re-read or re-verified.
     segments: List[Segment] = []
+    young_corrupt = False
     base = spool_dir / "runs" / network
     pending_files = sorted(base.glob("*/*.jsonl")) if base.exists() else []
     for i, f in enumerate(pending_files):
@@ -257,6 +394,7 @@ def drain_once(
             if m is not None and now - m >= min_age_s:
                 _quarantine(spool_dir, network, f, reason)
                 continue
+            young_corrupt = True
         segments.append(seg)
 
     # Durable confirmed top, written after every confirmed upload. The ledger stays the source of truth:
@@ -267,16 +405,46 @@ def drain_once(
         newest = spool_dir / uploaded_order[-1]
         if newest.exists():
             seg = parse_segment(newest, uploaded_order[-1])
+            problem = seg.error if not seg.ok else _signature_problem(seg, pub)
+            if problem:
+                m = _mtime(newest)
+                if m is not None and now - m >= min_age_s:
+                    _quarantine(spool_dir, network, newest, problem)
+                # Do not use a corrupt anchor; the durable confirmed top remains the last good position.
+                seg = Segment(rel=seg.rel, path=seg.path, error=problem)
             if seg.ok:
                 top = seg.head()
                 if confirmed_top is None or confirmed_top.get("hash") != top["hash"]:
                     confirmed_top = top
-        elif confirmed_top is None:
+        if confirmed_top is None:
             confirmed_top = rebuild_confirmed_top(spool_dir, network, uploaded_order, load_segments(spool_dir, network))
     elif confirmed_top is not None and int(confirmed_top.get("seq", 0)) != 0:
         confirmed_top = None                                   # empty ledger: nothing confirmed
+
+    recovery_top = _read_json(recovery_top_path) if recovery_order else None
+    if recovery_order:
+        newest_r = spool_dir / recovery_order[-1]
+        if newest_r.exists():
+            rseg = parse_segment(newest_r, recovery_order[-1])
+            problem = rseg.error if not rseg.ok else _signature_problem(rseg, pub)
+            if problem:
+                m = _mtime(newest_r)
+                if m is not None and now - m >= min_age_s:
+                    _quarantine(spool_dir, network, newest_r, problem)
+            else:
+                recovery_top = rseg.head()
+        if recovery_top is None:
+            for rel in reversed(recovery_order[:-1]):
+                p = spool_dir / rel
+                if p.exists():
+                    rseg = parse_segment(p, rel)
+                    if rseg.ok and not _signature_problem(rseg, pub):
+                        recovery_top = rseg.head()
+                        break
+
     written_head = _read_json(written_head_path) or {"seq": 0}
     uploaded = 0
+    allow_recovery = False
 
     while True:
         start_hash = confirmed_top["hash"] if confirmed_top else GENESIS
@@ -311,12 +479,7 @@ def drain_once(
             progressed = True
             notify_fn("WATCHDOG=1")
         if stopped or not progressed:
-            if not stopped and not walk.held:
-                tip_seq = int(confirmed_top["seq"]) if confirmed_top else 0
-                ahead = [s.rel for s in segments if s.ok and s.rel not in done and int(s.first["seq"]) > tip_seq]
-                if ahead:
-                    print(f"ALERT: {network}: chain break after seq {tip_seq}; files not linked to the chain were left "
-                          f"in place (not quarantined): {sorted(ahead)}", file=sys.stderr, flush=True)
+            allow_recovery = not stopped and not walk.held
             break
 
     # Write R2 head with NO R2 reads; retry on next pass if a previous head write failed.
@@ -324,7 +487,100 @@ def drain_once(
         remote_store.put(f"chains/{network}/head.json", json.dumps(confirmed_top).encode("utf-8"))
         _write_json_fsync(written_head_path, confirmed_top)
 
-    prune_old_uploaded(network, spool_dir, uploaded_order, now=now, max_age_s=prune_age_s)
+    alerts = _load_alerts(spool_dir, network)
+    _publish_alerts(spool_dir, network, remote_store, alerts)
+
+    if allow_recovery and alerts and not young_corrupt:
+        recovery_done = set(recovery_order)
+        while True:
+            progressed_r = False
+            position = confirmed_top
+            if recovery_top is not None and (position is None or int(recovery_top["seq"]) >= int(position["seq"])):
+                position = recovery_top
+            tip_seq = int(position["seq"]) if position else 0
+            remaining = [x for x in segments if x.ok and x.rel not in done and int(x.first["seq"]) > tip_seq]
+            if not remaining:
+                break
+
+            rw = None
+            if recovery_top is not None and position is recovery_top:
+                rw = walk_chain(remaining, recovery_top["hash"], tip_seq)
+                if not rw.chain and not rw.held:
+                    rw = None
+            if rw is None:
+                first_seq = min(int(x.first["seq"]) for x in remaining)
+                roots = [x for x in remaining if int(x.first["seq"]) == first_seq]
+                candidates = []
+                seen_starts = set()
+                for root in roots:
+                    key = root.start
+                    if key in seen_starts:
+                        continue
+                    seen_starts.add(key)
+                    if any(_explains_break(a, position, root) for a in alerts):
+                        candidates.append((root, walk_chain(remaining, root.first["prev"], first_seq - 1)))
+                if not candidates:
+                    break
+                if len(candidates) > 1:
+                    # Several disconnected starts: follow one only if later files resolve the fork.
+                    continued = [(root, w) for root, w in candidates if len(w.chain) > 1]
+                    if len(continued) != 1:
+                        print(f"{network}: holding undecided recovery files {[x.rel for x in roots]}", flush=True)
+                        break
+                    candidates = continued
+                root, rw = candidates[0]
+                if rw.chain:
+                    gap_ids = [a["id"] for a in alerts if _explains_break(a, position, root)]
+                    gap = {
+                        "type": "UPLOAD_CHAIN_GAP", "network": network,
+                        "after_seq": tip_seq,
+                        "after_hash": position["hash"] if position else GENESIS,
+                        "resumed_seq": int(root.first["seq"]),
+                        "resumed_prev": root.first["prev"],
+                        "resumed_file": root.rel,
+                        "alerts": gap_ids,
+                    }
+                    gap_id = hashlib.sha256(_json_bytes(gap)).hexdigest()[:24]
+                    _put_new(remote_store, f"recovery/{network}/_gaps/{gap_id}.json", _json_bytes(gap))
+            if rw.held and not rw.chain:
+                print(f"{network}: holding undecided recovery sibling files {[x.rel for x in rw.held]}", flush=True)
+                break
+
+            stop_r = False
+            for seg in rw.chain:
+                m = _mtime(seg.path)
+                if m is None or now - m < min_age_s:
+                    stop_r = True
+                    break
+                data = seg.path.read_bytes()
+                # Original bytes and signatures; separate prefix keeps the break visible to every consumer.
+                key = "recovery/" + seg.rel[len("runs/"):]
+                _put_new(remote_store, key, data)
+                if seg.rel not in recovery_done:
+                    _record_uploaded(recovery_ledger, seg.rel)
+                    recovery_order.append(seg.rel)
+                    recovery_done.add(seg.rel)
+                done.add(seg.rel)
+                uploaded += 1
+                recovery_top = seg.head()
+                _write_json_fsync(recovery_top_path, recovery_top)
+                progressed_r = True
+                notify_fn("WATCHDOG=1")
+            if stop_r or rw.held or not progressed_r:
+                break
+
+    if allow_recovery:
+        tip_seq = int(confirmed_top["seq"]) if confirmed_top else 0
+        if recovery_top is not None:
+            tip_seq = max(tip_seq, int(recovery_top["seq"]))
+        ahead = [x.rel for x in segments if x.ok and x.rel not in done and int(x.first["seq"]) > tip_seq]
+        if ahead:
+            kind = "recovery chain break" if recovery_order else "chain break"
+            print(f"ALERT: {network}: {kind} after seq {tip_seq}; files not linked to the chain were left "
+                  f"in place (not quarantined): {sorted(ahead)}", file=sys.stderr, flush=True)
+
+    prune_old_uploaded(network, spool_dir, uploaded_order, now=now, max_age_s=prune_age_s,
+                       recovered=recovery_order)
     notify_fn("WATCHDOG=1")
     return uploaded
 

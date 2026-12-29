@@ -108,11 +108,54 @@ def pull_network(
             tmp.replace(out)
             copied += 1
 
+    _pull_recovery(remote_store, dst, network, start)
     _advance_head_linked(dst, network)
     cursor_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = cursor_path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps({"from_day": oldest}))
     tmp.replace(cursor_path)
+    return copied
+
+
+def _pull_recovery(remote_store, dst: Path, network: str, start: str) -> int:
+    """Copy alert markers and files saved after a quarantined break, keeping them outside canonical runs/."""
+    copied = 0
+    has_alert = False
+    for key in sorted(remote_store.list(f"recovery/{network}/")):
+        parts = key.split("/")
+        if len(parts) != 4 or any(part in ("", ".", "..") for part in parts):
+            continue
+        if parts[2] in ("_alerts", "_gaps"):
+            if not parts[3].endswith(".json"):
+                continue
+            if parts[2] == "_alerts":
+                has_alert = True
+        elif not (DAY_RE.match(parts[2]) and parts[2] >= start and parts[3].endswith(".jsonl")):
+            continue
+        out = dst / key
+        if out.exists():
+            continue
+        data = remote_store.get(key)
+        if data is None:
+            continue
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_name(out.name + ".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(out)
+        copied += 1
+    if has_alert:
+        # Mirror the current alert for the dead-man fallback, including removal by an operator.
+        key = f"chains/{network}/upload_alert.json"
+        data = remote_store.get(key)
+        out = dst / key
+        if data is None:
+            if out.exists():
+                out.unlink()
+        elif not out.exists() or out.read_bytes() != data:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            tmp = out.with_name(out.name + ".tmp")
+            tmp.write_bytes(data)
+            tmp.replace(out)
     return copied
 
 

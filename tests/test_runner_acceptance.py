@@ -46,7 +46,8 @@ def aws(extra=None):
 def make(tmp_path, t=T0, network="gcp", regions=None, checks=None, control=ok, clock_status=lambda: (True, 3), notify=None, **envx):
     keyfile = tmp_path / "signing.key"
     keyfile.write_text(SEED)
-    env = {"PROBE_NETWORK": network, "PROBE_SPOOL_DIR": str(tmp_path / "spool"), "PROBE_SIGNING_KEY_FILE": str(keyfile)}
+    env = {"PROBE_NETWORK": network, "PROBE_SPOOL_DIR": str(tmp_path / "spool"), "PROBE_SIGNING_KEY_FILE": str(keyfile),
+            "PROBE_RULES_VERSION": "test-rules"}
     if regions:
         env["PROBE_REGIONS"] = regions
     env.update(envx)
@@ -278,7 +279,7 @@ def test_10_second_runner_fails_on_lock(tmp_path):
     code = (
         "import sys; sys.path.insert(0, %r)\n"
         "from server.runner import Runner, RunnerError\n"
-        "r = Runner(env={'PROBE_NETWORK': 'gcp', 'PROBE_SPOOL_DIR': %r, 'PROBE_SIGNING_KEY_FILE': %r},\n"
+        "r = Runner(env={'PROBE_NETWORK': 'gcp', 'PROBE_SPOOL_DIR': %r, 'PROBE_SIGNING_KEY_FILE': %r, 'PROBE_RULES_VERSION': 'test-rules'},\n"
         "           checks_by_region={'us-east-1': []}, control=('control', 'HTTPS GET', lambda: None), clock_status=lambda: (True, 0))\n"
         "try:\n"
         "    r.start()\n"

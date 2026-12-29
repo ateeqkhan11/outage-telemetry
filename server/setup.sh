@@ -55,6 +55,13 @@ install -d -o root -g nimbus-probe -m 0750 "$CONF_DIR"
 install -d -o root -g root -m 0755 "$INSTALL_DIR/repo"
 
 echo "[4/7] Installing repository (rsync --exclude .git) and Python virtualenv..."
+# Record the commit SHA before rsync drops .git, so records carry the installed sw_version.
+if VERSION_SHA="$(git -C "$REPO_SRC" rev-parse HEAD 2>/dev/null)" && [ -n "$VERSION_SHA" ]; then
+  echo "$VERSION_SHA" > "$REPO_SRC/VERSION"
+elif [ ! -s "$REPO_SRC/VERSION" ]; then
+  echo "ERROR: cannot determine the commit SHA of $REPO_SRC and no VERSION file is present." >&2
+  exit 1
+fi
 rsync -a --delete --exclude '.git' "$REPO_SRC/" "$INSTALL_DIR/repo/"
 chmod +x "$INSTALL_DIR/repo/server/wait_chrony.sh"
 python3 -m venv "$INSTALL_DIR/venv"
@@ -106,8 +113,9 @@ validate_env() {
   if grep -q "REPLACE_" "$ENV_FILE"; then
     return 1
   fi
-  for var in PROBE_NETWORK PROBE_SIGNING_KEY_FILE PROBE_BUCKET R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET; do
+  for var in PROBE_NETWORK PROBE_SIGNING_KEY_FILE PROBE_RULES_VERSION PROBE_BUCKET R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET; do
     if ! grep -Eq "^[[:space:]]*${var}=.+" "$ENV_FILE"; then
+      echo "Missing $var in $ENV_FILE." >&2
       return 1
     fi
   done

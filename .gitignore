@@ -13,3 +13,6 @@ app/instance/
 .impeccable/decision/
 .impeccable/build/
 .impeccable/questions/
+
+# Written by server/setup.sh with the commit SHA before rsync drops .git
+/VERSION

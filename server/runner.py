@@ -105,6 +105,13 @@ def chrony_clock() -> Tuple[bool, Optional[int]]:
 
 
 def git_sha(repo: Path) -> str:
+    # Installed copies have no .git (setup rsync excludes it); setup writes the commit SHA to VERSION first.
+    try:
+        v = (repo / "VERSION").read_text().strip()
+        if v:
+            return v
+    except OSError:
+        pass
     try:
         out = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=5)
         sha = out.stdout.strip()
@@ -231,7 +238,9 @@ class Runner:
         self.host = _ascii(f"{self.network} {host}", 80)
         self.server_id = _ascii(self.env.get("PROBE_SERVER_ID", "").strip() or host, 80)
         self.sw_version = sw_version or git_sha(repo)
-        self.rules_version = self.env.get("PROBE_RULES_VERSION", "").strip() or rules_version(repo)
+        self.rules_version = self.env.get("PROBE_RULES_VERSION", "").strip()
+        if not self.rules_version:
+            raise RunnerError("PROBE_RULES_VERSION must be set explicitly in the env file; refusing to start")
         self.account = self.env.get("PROBE_TARGET_ACCOUNT", "").strip()
 
         # 2. regions

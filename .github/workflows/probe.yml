@@ -85,7 +85,9 @@ jobs:
               python scripts/pull_cloudflare.py --url "${{ vars.CF_PROBE_URL }}" --store store || echo "cloudflare pull failed"
             fi
             # Pull shadow/voting VM networks from R2 (skips cleanly with exit 0 if R2 secrets are not set).
-            python scripts/pull_r2.py --store store --networks gcp,oracle-a,oracle-b || echo "r2 pull failed"
+            if ! python scripts/pull_r2.py --store store --networks gcp,oracle-a,oracle-b; then
+              echo "::error::pull_r2 failed for one or more networks (continuing to save other networks)" >&2
+            fi
             # Sync/pull can recopy forks that prune already moved to archive/; drop those copies before prune and commit.
             for n in aws gcp oracle-a oracle-b; do python scripts/drop_recopied_forks.py --store store --network $n || true; done
             for n in aws cloudflare gcp oracle-a oracle-b; do python scripts/prune_forks.py --store store --network $n || true; done

@@ -106,18 +106,33 @@ validate_env() {
   if grep -q "REPLACE_" "$ENV_FILE"; then
     return 1
   fi
-  for var in PROBE_NETWORK PROBE_SIGNING_KEY_FILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY PROBE_BUCKET R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET; do
+  for var in PROBE_NETWORK PROBE_SIGNING_KEY_FILE PROBE_BUCKET R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET; do
     if ! grep -Eq "^[[:space:]]*${var}=.+" "$ENV_FILE"; then
       return 1
     fi
   done
+  # AWS credentials: either static read-only keys, or federation mode (AWS_ROLE_ARN plus a web identity
+  # token file, e.g. Google workload identity federation writing to AWS_WEB_IDENTITY_TOKEN_FILE).
+  if grep -Eq "^[[:space:]]*AWS_ROLE_ARN=.+" "$ENV_FILE"; then
+    if ! grep -Eq "^[[:space:]]*AWS_WEB_IDENTITY_TOKEN_FILE=.+" "$ENV_FILE"; then
+      echo "AWS_ROLE_ARN is set (federation mode) but AWS_WEB_IDENTITY_TOKEN_FILE is missing." >&2
+      return 1
+    fi
+  else
+    for var in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+      if ! grep -Eq "^[[:space:]]*${var}=.+" "$ENV_FILE"; then
+        echo "Set either static $var or AWS_ROLE_ARN + AWS_WEB_IDENTITY_TOKEN_FILE (federation mode)." >&2
+        return 1
+      fi
+    done
+  fi
   [ -f "$KEY_FILE" ]
 }
 
 echo "[7/7] Checking env validation before enabling services..."
 if validate_env; then
-  systemctl enable nimbus-uploader.service
-  echo "Env validated: nimbus-uploader.service enabled."
+  systemctl enable --now nimbus-uploader.service
+  echo "Env validated: nimbus-uploader.service enabled and started."
   if [ -f "$INSTALL_DIR/repo/server/runner.py" ]; then
     echo "NOTE: server/runner.py is present; enable nimbus-probe.service explicitly once public key is committed:"
     echo "  sudo systemctl enable --now nimbus-probe.service nimbus-uploader.service"

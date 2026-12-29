@@ -1,7 +1,8 @@
 #cloud-config
 # Cloud-init user-data for Google Cloud e2-micro (us-central1, Standard persistent disk, Standard network tier).
 # Non-AWS DNS and scheduling; chrony uses Google's metadata NTP plus two independent public pools.
-# IMPORTANT: Replace REPO_REF below with a pinned commit SHA or branch name before launching (never main).
+# IMPORTANT: Replace REPO_REF below with the full 40-character commit SHA of the reviewed/merged
+# mike_multi_network commit before launching. Branch names (including main) are rejected.
 package_update: true
 packages:
   - git
@@ -29,10 +30,10 @@ write_files:
     content: |
       #!/usr/bin/env bash
       set -euo pipefail
-      REPO_URL="${REPO_URL:-https://github.com/mwirtz946/outage-telemetry.git}"
-      REPO_REF="${REPO_REF:-REPLACE_WITH_PINNED_COMMIT_OR_BRANCH}"
-      if [ "$REPO_REF" = "main" ] || [ "$REPO_REF" = "REPLACE_WITH_PINNED_COMMIT_OR_BRANCH" ]; then
-        echo "ERROR: Set REPO_REF to a pinned commit SHA or review branch (never main)." >&2
+      REPO_URL="${REPO_URL:-https://github.com/ateeqkhan11/outage-telemetry.git}"   # override REPO_URL if needed
+      REPO_REF="${REPO_REF:-REPLACE_WITH_40_CHAR_COMMIT_SHA}"
+      if ! [[ "$REPO_REF" =~ ^[0-9a-f]{40}$ ]]; then
+        echo "ERROR: REPO_REF must be a full 40-character lowercase commit SHA (got: $REPO_REF)." >&2
         exit 1
       fi
       rm -rf /opt/nimbus-src

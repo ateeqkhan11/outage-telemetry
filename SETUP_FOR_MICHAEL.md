@@ -3,6 +3,7 @@
 Most automation is on the `mike_multi_network` branch (`server/runner.py` is still pending owner approval, so `nimbus-probe.service` stays disabled until it is added). The steps below require your credit card, ID verification, cloud console access, or founder approval.
 
 **Recommended order:**
+0. Push `mike_multi_network` to your fork, get it reviewed (and merged by Ateeq if he agrees), then copy that commit's full 40-character SHA into `REPO_REF` in `server/cloud-init-gcp.yaml` and `server/cloud-init-oracle.yaml`. Cloud-init clones `https://github.com/ateeqkhan11/outage-telemetry.git` by default (override `REPO_URL` if the commit only exists on your fork) and refuses anything that is not a 40-character SHA.
 1. Confirm Ateeq's live deploy of `nimbus-app` (`3f067f9`) and start the `us-east-1` clean-data clock first.
 2. Complete the `nimbus-app` `mike_region_filter` branch on your Mac before enabling any region beyond `us-east-1`.
 3. Provision GCP and Oracle VMs in **shadow mode** (`PROBE_REGIONS=us-east-1`).
@@ -72,8 +73,8 @@ On each VM (`gcp`, `oracle-a`, `oracle-b`):
    sudo bash server/setup.sh gcp       # or oracle-a / oracle-b
    ```
 2. Copy the printed **public key** and commit it to `keys/<net>.pub`, and paste the printed provenance row into `keys/PROVENANCE.md` **before** starting the service.
-3. Edit `/etc/nimbus-probe/env` (as root) with that VM's AWS read-only credentials and scoped R2 API token.
-4. Re-run `sudo bash server/setup.sh <net>` to validate `/etc/nimbus-probe/env` and enable `nimbus-uploader`. Leave `nimbus-probe.service` disabled until `server/runner.py` is approved and added, then start and verify:
+3. Edit `/etc/nimbus-probe/env` (as root) with that VM's AWS read-only credentials (static keys, or federation mode on Google: `AWS_ROLE_ARN` plus `AWS_WEB_IDENTITY_TOKEN_FILE`) and scoped R2 API token.
+4. Re-run `sudo bash server/setup.sh <net>` to validate `/etc/nimbus-probe/env` and enable and start `nimbus-uploader` (`systemctl enable --now nimbus-uploader`). Leave `nimbus-probe.service` disabled until `server/runner.py` is approved and added, then start and verify:
    ```bash
    sudo systemctl status nimbus-uploader
    chronyc tracking

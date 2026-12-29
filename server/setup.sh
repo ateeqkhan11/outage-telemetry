@@ -141,7 +141,18 @@ validate_env() {
       systemctl enable --now nimbus-gcp-token.timer
       systemctl start nimbus-gcp-token.service || echo "WARNING: initial Google identity token fetch failed." >&2
     fi
-    if ! sudo -u nimbus-probe test -r "$FED_TOKEN" || [ ! -s "$FED_TOKEN" ]; then
+    if id nimbus-probe >/dev/null 2>&1; then
+      TOKEN_READABLE=0
+      runuser -u nimbus-probe -- test -r "$FED_TOKEN" 2>/dev/null || sudo -u nimbus-probe test -r "$FED_TOKEN" 2>/dev/null || TOKEN_READABLE=1
+    else
+      TOKEN_READABLE=0
+      [ -r "$FED_TOKEN" ] || TOKEN_READABLE=1
+    fi
+    if [ "$TOKEN_READABLE" != 0 ]; then
+      echo "Federation token file $FED_TOKEN is not readable by nimbus-probe." >&2
+      return 1
+    fi
+    if [ ! -s "$FED_TOKEN" ]; then
       echo "Federation token file $FED_TOKEN is missing, empty, or not readable by nimbus-probe." >&2
       return 1
     fi

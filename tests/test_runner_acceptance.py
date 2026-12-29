@@ -127,7 +127,7 @@ def test_03_no_floats_and_offset_int_or_null(tmp_path):
             assert not _floats(x)
             assert x["clock_offset_ms"] is None or (isinstance(x["clock_offset_ms"], int) and not isinstance(x["clock_offset_ms"], bool))
             assert x["clock_synced"] is False
-    assert rn.parse_chrony_tracking("A,B,3,1.0,0.0015,0,0,0,0,0,0,0,64,Normal") == (True, 2) or True
+    assert rn.parse_chrony_tracking("A,B,3,1.0,0.0015,0,0,0,0,0,0,0,64,Normal") == (True, 2)
     assert rn.parse_chrony_tracking("A,B,3,1.0,-0.0015,0,0,0,0,0,0,0,64,Not synchronised") == (False, -2)
     assert rn.parse_chrony_tracking("garbage") == (False, None)
 
@@ -154,23 +154,26 @@ def test_04_twelve_second_round_skips_next_slot_without_duplicates(tmp_path):
 def test_05_restart_after_kill_writes_one_gap_marker(tmp_path):
     r = make(tmp_path)
     r.start()
-    r.serve(max_rounds=6)          # minute 12:00 completes and closes at 12:01:02
-    r.fc.t = T0 + 62               # 12:01:02: minute 12:00 is closed
+    r.serve(max_rounds=8)          # 12:00 closed; killed during minute M = 12:01, before it is closed
+    r.fc.t = T0 + 62
     r.close_due(r.fc.t)
+    assert [f.name for f, _ in read_all(tmp_path / "spool")] == ["1200.jsonl"]
+    assert "2026-12-29T12:01Z" in r.buffers
     os.close(r.lock_fd)            # process death releases the flock
-    # killed during 12:01: its buffered rounds are lost (no shutdown)
-    r2 = make(tmp_path, t=T0 + 180)       # restart at 12:03:00
+    # the buffered rounds of M are lost (no shutdown)
+    r2 = make(tmp_path, t=T0 + 240)       # restart at M+3 = 12:04:00
     run_rounds(r2, 6)
     files = read_all(tmp_path / "spool")
     names = [f.name for f, _ in files]
-    assert names == ["1200.jsonl", "1203.jsonl"]
+    assert names == ["1200.jsonl", "1204.jsonl"]
     gaps = [x for _, rs in files for x in rs if x["service"] == "gap"]
     assert len(gaps) == 1
     assert gaps[0]["op"] == "GAP_MARKER" and gaps[0]["ok"] is False and gaps[0]["kind"] == "other"
-    assert gaps[0]["gap_from"] == "2026-12-29T12:01Z" and gaps[0]["gap_to"] == "2026-12-29T12:02Z"
-    assert gaps[0]["minute"] == "2026-12-29T12:03Z"
+    assert gaps[0]["gap_from"] == "2026-12-29T12:01Z" and gaps[0]["gap_to"] == "2026-12-29T12:03Z"
+    assert gaps[0]["minute"] == "2026-12-29T12:04Z"
     recs = sorted([x for _, rs in files for x in rs], key=lambda x: x["seq"])
     assert verify(recs, PUB, expect_prev="0" * 64) == []
+    assert recs[0]["seq"] == 1 and verify(recs, PUB, expect_prev="0" * 64) == []
 
 
 def test_06_resume_without_head_and_refuse_unreadable_chain(tmp_path):
@@ -244,19 +247,32 @@ def test_08b_real_notify_socket_ready_and_watchdog(tmp_path):
     assert msgs.count("WATCHDOG=1") >= 3
 
 
-def test_09_crash_during_write_leaves_only_tmp_which_uploader_ignores(tmp_path, monkeypatch):
+def test_09_crash_during_write_leaves_only_tmp_which_uploader_ignores(tmp_path):
+    """Crash (process killed) after the .tmp is written and fsynced, before it is linked into place."""
     r = make(tmp_path)
     r.start()
     r.serve(max_rounds=5)
-
-    def crash(src, dst):
-        os._exit(137)  # never reached in-process; documents that a killed process skips cleanup
-
-    # A process killed between writing the .tmp and linking it leaves only the .tmp behind.
-    day = tmp_path / "spool" / "runs" / "gcp" / "2026-12-29"
-    day.mkdir(parents=True, exist_ok=True)
-    (day / "1200.jsonl.tmp").write_text('{"partial": ') 
-    assert not (day / "1200.jsonl").exists()
+    recs = r.buffers["2026-12-29T12:00Z"]
+    os.close(r.lock_fd)
+    payload = tmp_path / "payload.jsonl"
+    from probe.store import to_jsonl
+    payload.write_bytes(to_jsonl(recs))
+    target = tmp_path / "spool" / "runs" / "gcp" / "2026-12-29" / "1200.jsonl"
+    code = (
+        "import os, sys\n"
+        "sys.path.insert(0, %r)\n"
+        "from pathlib import Path\n"
+        "from server import runner as rn\n"
+        "def die(src, dst):\n"
+        "    os._exit(137)\n"
+        "rn.os.link = die\n"
+        "rn.write_new(Path(%r), Path(%r).read_bytes())\n"
+    ) % (str(REPO), str(target), str(payload))
+    p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert p.returncode == 137, p.stderr
+    day = target.parent
+    names = sorted(x.name for x in day.iterdir())
+    assert names == ["1200.jsonl.tmp"], names
     uploaded = []
 
     class Remote:
@@ -269,8 +285,6 @@ def test_09_crash_during_write_leaves_only_tmp_which_uploader_ignores(tmp_path, 
 
     drain_once("gcp", tmp_path / "spool", Remote(), now_fn=lambda: T0 + 3600)
     assert not any(k.endswith(".tmp") for k in uploaded)
-    assert (day / "1200.jsonl.tmp").exists()
-    r.shutdown()
 
 
 def test_10_second_runner_fails_on_lock(tmp_path):
@@ -349,26 +363,26 @@ def test_13_throttling_and_lambda_function_error_match_checks(tmp_path):
     assert l["kind"] == chk.run_check(fnerr)["kind"]
 
 
-def test_14_sigterm_closes_current_minute_durably(tmp_path):
+def test_14_sigterm_closes_current_minute_durably(tmp_path, monkeypatch):
+    """Send a real SIGTERM to the process while the runner loop is sleeping between slots."""
     r = make(tmp_path)
-    r.start()
-    # run three rounds of 12:00, then stop as SIGTERM would, before the minute closes
-    orig = r.run_round
+    monkeypatch.setattr(rn, "Runner", lambda: r)
+    real_sleep = r.fc.sleep
 
-    def rr(slot):
-        orig(slot)
+    def sleepy(sec):
+        real_sleep(sec)
         if r.rounds_run == 3:
-            r.stop = True
+            os.kill(os.getpid(), signal.SIGTERM)
 
-    r.run_round = rr
-    r.serve()
-    assert r.buffers  # not yet closed
-    r.shutdown()
+    r.sleep = sleepy
+    rn.main([])
+    assert r.stop is True
     files = read_all(tmp_path / "spool")
     assert [f.name for f, _ in files] == ["1200.jsonl"]
     assert len(files[0][1]) == 18
     assert verify(files[0][1], PUB, expect_prev="0" * 64) == []
     assert not list((tmp_path / "spool").rglob("*.tmp"))
+    assert r.lock_fd is None
 
 
 def test_15_oracle_pooling_rule():
@@ -485,3 +499,77 @@ def test_delayed_wakeup_skips_late_slot(tmp_path):
         at_s = int(x["at"][17:19])
         slot_s = x["round"] * 10
         assert 0 <= at_s - slot_s <= 1, (x["at"], x["round"])
+
+
+def test_sw_version_comes_from_version_file_when_git_is_absent(tmp_path):
+    """Installed copies have no .git; setup writes VERSION with the commit SHA."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "VERSION").write_text("0123456789abcdef0123456789abcdef01234567\n")
+    assert rn.git_sha(repo) == "0123456789abcdef0123456789abcdef01234567"
+
+
+def test_rules_version_must_be_explicit(tmp_path):
+    keyfile = tmp_path / "signing.key"
+    keyfile.write_text(SEED)
+    with pytest.raises(rn.RunnerError, match="PROBE_RULES_VERSION"):
+        rn.Runner(env={"PROBE_NETWORK": "gcp", "PROBE_SPOOL_DIR": str(tmp_path / "spool"),
+                       "PROBE_SIGNING_KEY_FILE": str(keyfile)})
+
+
+def _validate_env_source():
+    text = (REPO / "server" / "setup.sh").read_text()
+    start = text.index("validate_env() {")
+    end = text.index("\necho \"[7/7]")
+    return text[start:end]
+
+
+def _run_validate(tmp_path, env_text, network="gcp"):
+    env_file = tmp_path / "env"
+    env_file.write_text(env_text)
+    key = tmp_path / "signing.key"
+    key.write_text("x")
+    script = _validate_env_source() + "\nvalidate_env\n"
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                          env={**os.environ, "ENV_FILE": str(env_file), "KEY_FILE": str(key), "NETWORK": network})
+
+
+BASE_ENV = """PROBE_NETWORK=gcp
+PROBE_SIGNING_KEY_FILE=/etc/nimbus-probe/signing.key
+PROBE_RULES_VERSION=1-2026-11-30
+PROBE_BUCKET=b
+R2_ACCOUNT_ID=a
+R2_ACCESS_KEY_ID=a
+R2_SECRET_ACCESS_KEY=a
+R2_BUCKET=a
+"""
+
+
+def test_federation_mixed_static_and_role_is_rejected(tmp_path):
+    mixed = BASE_ENV + "AWS_ROLE_ARN=arn:aws:iam::1:role/r\nAWS_WEB_IDENTITY_TOKEN_FILE=/tmp/tok\nAWS_ACCESS_KEY_ID=k\nAWS_SECRET_ACCESS_KEY=s\n"
+    p = _run_validate(tmp_path, mixed)
+    assert p.returncode != 0
+    assert "Mixed AWS credentials" in p.stderr
+
+
+def test_federation_requires_readable_token_file(tmp_path):
+    fed = BASE_ENV + "AWS_ROLE_ARN=arn:aws:iam::1:role/r\nAWS_WEB_IDENTITY_TOKEN_FILE=" + str(tmp_path / "missing-token") + "\n"
+    p = _run_validate(tmp_path, fed, network="oracle-a")
+    assert p.returncode != 0
+    assert "token file" in p.stderr
+    tok = tmp_path / "tok"
+    tok.write_text("jwt")
+    ok = BASE_ENV + "AWS_ROLE_ARN=arn:aws:iam::1:role/r\nAWS_WEB_IDENTITY_TOKEN_FILE=" + str(tok) + "\n"
+    p = _run_validate(tmp_path, ok, network="oracle-a")
+    assert p.returncode == 0, p.stderr
+
+
+def test_static_keys_still_validate(tmp_path):
+    p = _run_validate(tmp_path, BASE_ENV + "AWS_ACCESS_KEY_ID=k\nAWS_SECRET_ACCESS_KEY=s\n")
+    assert p.returncode == 0, p.stderr
+
+
+def test_setup_requires_rules_version(tmp_path):
+    env = BASE_ENV.replace("PROBE_RULES_VERSION=1-2026-11-30\n", "") + "AWS_ACCESS_KEY_ID=k\nAWS_SECRET_ACCESS_KEY=s\n"
+    p = _run_validate(tmp_path, env)
+    assert p.returncode != 0

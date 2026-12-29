@@ -152,3 +152,9 @@ def test_frozen_rolling_config_unchanged_with_failing_shadow_records(tmp_path):
         assert with_shadow["services"][svc]["state"] == base["services"][svc]["state"] == "up"
         assert with_shadow["services"][svc]["uptime_pct"] == base["services"][svc]["uptime_pct"]
         assert with_shadow["services"][svc]["minutes_judged"] == base["services"][svc]["minutes_judged"]
+        assert with_shadow["services"][svc]["checks"] == base["services"][svc]["checks"]
+        assert with_shadow["services"][svc]["failed"] == base["services"][svc]["failed"] == 0
+        assert with_shadow["services"][svc]["timeline"] == base["services"][svc]["timeline"]
+        assert with_shadow["shadow"]["services"][svc]["failed"] > 0
+    assert sorted(with_shadow["shadow"]["networks"].keys()) == ["gcp", "mystery-net", "oracle-a"]
+    assert with_shadow["reference"]["networks"] == {}

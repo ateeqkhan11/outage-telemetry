@@ -138,15 +138,39 @@ def build(store, keys_dir: str, cfg: dict, hours: int = 24, now: Optional[dateti
         if m_key in states and any(states[m_key][s] == "unknown" for s in services)
     }
 
+    shadow_recs = [r for r in recs if network_role(r["network"], cfg) == "shadow"]
+    ref_recs = [r for r in recs if network_role(r["network"], cfg) == "reference"]
+    ref_nets = sorted(n for n in nets if network_role(n, cfg) == "reference")
+    hour_ago = (now - timedelta(hours=1)).replace(tzinfo=None)
+
+    def _group_svc_stats(group_recs: List[dict]) -> dict:
+        out = {}
+        for svc in services:
+            g_rows = [r for r in group_recs if r["service"] == svc]
+            g_by_net = defaultdict(list)
+            for r in g_rows:
+                g_by_net[r["network"]].append(r)
+            out[svc] = {
+                "checks": len(g_rows),
+                "failed": sum(1 for r in g_rows if not r["ok"]),
+                "latency_ms_p50_last_hour": {
+                    n: int(statistics.median([r["latency_ms"] for r in rs if r["ok"] and datetime.strptime(r["minute"], FMT) >= hour_ago] or [0]))
+                    for n, rs in g_by_net.items()
+                },
+                "last_error": next((r["error"] for r in reversed(g_rows) if r["error"]), None),
+            }
+        return out
+
     svc_out = {}
     for svc in services:
-        rows = [r for r in recs if r["service"] == svc]
+        # Voter-only rows for checks, failed counters, and timeline (shadow & reference kept separate).
+        rows = [r for r in counted if r["service"] == svc]
         by_net = defaultdict(list)
         for r in rows:
             by_net[r["network"]].append(r)
         known = [m for m in states if states[m][svc] != "unknown"]
         up = sum(1 for m in known if states[m][svc] == "up")
-        # timeline: share of failed checks per 10 minutes, all networks together
+        # timeline: share of failed checks per 10 minutes, voting networks only
         buckets = defaultdict(lambda: [0, 0])
         for r in rows:
             t = datetime.strptime(r["minute"], FMT)
@@ -162,7 +186,6 @@ def build(store, keys_dir: str, cfg: dict, hours: int = 24, now: Optional[dateti
             f, n = buckets.get(k, (0, 0))
             timeline.append({"t": k, "checks": n, "failed": f})
             t += timedelta(minutes=BUCKET_MIN)
-        hour_ago = (now - timedelta(hours=1)).replace(tzinfo=None)
         svc_out[svc] = {
             "state": states[last_min][svc] if last_min else "unknown",
             "uptime_pct": round(100 * up / len(known), 3) if known else None,
@@ -173,6 +196,15 @@ def build(store, keys_dir: str, cfg: dict, hours: int = 24, now: Optional[dateti
             "last_error": next((r["error"] for r in reversed(rows) if r["error"]), None),
             "timeline": timeline,
         }
+
+    shadow_section = {
+        "networks": {n: networks[n] for n in shadow_nets},
+        "services": _group_svc_stats(shadow_recs),
+    }
+    reference_section = {
+        "networks": {n: networks[n] for n in ref_nets},
+        "services": _group_svc_stats(ref_recs),
+    }
 
     det = detect(counted, cfg) if counted else {"region": []}
     sample = {}
@@ -198,7 +230,7 @@ def build(store, keys_dir: str, cfg: dict, hours: int = 24, now: Optional[dateti
         "overall": ("down" if last_min and any(states[last_min][s] == "down" for s in services)
                     else ("up" if last_min and all(states[last_min][s] == "up" for s in services) else "unknown")),
         "last_minute": last_min,
-        "services": svc_out, "networks": networks, "outages": det["region"],
+        "services": svc_out, "networks": networks, "shadow": shadow_section, "reference": reference_section, "outages": det["region"],
         "public_keys": {n: (Path(keys_dir) / f"{n}.pub").read_text().strip() for n in nets if (Path(keys_dir) / f"{n}.pub").exists()},
         "sample_records": sample,
     }

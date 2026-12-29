@@ -1,6 +1,6 @@
 # Setup Steps for Michael (Human-Required Actions Only)
 
-Everything that could be automated in code is already on the `mike_multi_network` branch. The steps below require your credit card, ID verification, cloud console access, or founder approval.
+Most automation is on the `mike_multi_network` branch (`server/runner.py` is still pending owner approval, so `nimbus-probe.service` stays disabled until it is added). The steps below require your credit card, ID verification, cloud console access, or founder approval.
 
 **Recommended order:**
 1. Confirm Ateeq's live deploy of `nimbus-app` (`3f067f9`) and start the `us-east-1` clean-data clock first.
@@ -33,7 +33,7 @@ Everything that could be automated in code is already on the `mike_multi_network
    - **NEVER pick `us-ashburn-1`** (same metro area as AWS `us-east-1`).
 3. **Idle reclamation decision (Pay As You Go upgrade):**
    - Oracle reclaims Always Free instances that stay under 20% CPU and network utilization for 7 days, which a light probe will trigger.
-   - **Decision for you:** Upgrade the account to **Pay As You Go** (Oracle states Always Free shapes remain $0, places a temporary ~$100 authorization hold on your card at upgrade, and exempts Always Free instances from idle reclamation). Immediately set a **$1/month budget alert** and compartment quota/spending limit.
+   - **Decision for you:** Consider upgrading the account to **Pay As You Go** (Oracle places a temporary ~$100 authorization hold on your card at upgrade; **check Oracle's current docs** to confirm whether PAYG still exempts Always Free instances from idle reclamation and whether Always Free shapes remain $0). Immediately set a **$1/month budget alert** and compartment quota/spending limit.
    - If you skip PAYG, expect to rebuild the VMs whenever Oracle reclaims them.
 4. **Create TWO VMs in DIFFERENT Fault Domains:**
    - **VM 1 (`oracle-a`):** Compute -> Instances -> Create instance -> Ubuntu 24.04 -> Shape `VM.Standard.E2.1.Micro` (AMD — skip Arm A1 due to capacity errors) -> **Fault Domain 1**. Paste `server/cloud-init-oracle.yaml` (keeping `oracle-a`).
@@ -73,10 +73,9 @@ On each VM (`gcp`, `oracle-a`, `oracle-b`):
    ```
 2. Copy the printed **public key** and commit it to `keys/<net>.pub`, and paste the printed provenance row into `keys/PROVENANCE.md` **before** starting the service.
 3. Edit `/etc/nimbus-probe/env` (as root) with that VM's AWS read-only credentials and scoped R2 API token.
-4. Start and verify the services:
+4. Re-run `sudo bash server/setup.sh <net>` to validate `/etc/nimbus-probe/env` and enable `nimbus-uploader`. Leave `nimbus-probe.service` disabled until `server/runner.py` is approved and added, then start and verify:
    ```bash
-   sudo systemctl start nimbus-probe nimbus-uploader
-   sudo systemctl status nimbus-probe nimbus-uploader
+   sudo systemctl status nimbus-uploader
    chronyc tracking
    ```
 5. Confirm minute files appear in R2 and are pulled into the `data` branch by GitHub Actions in **shadow mode**.

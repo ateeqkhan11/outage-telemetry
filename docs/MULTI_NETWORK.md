@@ -17,20 +17,25 @@ Quorum is counted by **independent company**, never by raw server count:
 
 ### Why `oracle-a` and `oracle-b` are separate network IDs
 
-Oracle Always Free provides two micro VMs. Running two VMs under a single network ID would risk chain forks whenever both VMs write to the same chain head. Instead, each VM has its own network ID (`oracle-a` and `oracle-b`), its own on-server Ed25519 key, and its own hash chain. Both IDs map to company `oracle` in `probe/networks.py` and `trigger_v1_multi_network_draft.json`. Once promoted, scoring pools their usable calls into a single `oracle` company vote (~12 checks/minute across two fault domains, surviving single-VM reboots).
+Oracle Always Free provides two micro VMs. Running two VMs under a single network ID would risk chain forks whenever both VMs write to the same chain head. Instead, each VM has its own network ID (`oracle-a` and `oracle-b`), its own on-server Ed25519 key, and its own hash chain. Both IDs map to company `oracle` in `probe/networks.py` and `trigger_v1_multi_network_draft.json`.
+
+- **Open decision (Oracle pooling semantics):** Before promoting `oracle-a` and `oracle-b`, founders and Actuary must decide whether company `oracle` fails a minute when **pooled** usable calls across both VMs cross the fail share, OR when **any single server** fails with >=5 usable calls.
 
 Azure is intentionally excluded because GitHub Actions already represents Microsoft.
 
 ## 2. Shadow Mode & Promotion Rules
 
 - **Explicit voting list:** A network votes only when listed in `voting_networks` (currently `["github", "cloudflare"]`). All other non-reference networks run in **shadow mode**: their records are signed, uploaded to R2, pulled into the `data` branch, chain-verified, and reported in coverage metrics, but they never affect outage states, uptime, or readiness.
-- **Frozen rules untouched:** Frozen rules files and their SHA-256 hashes are never modified. Explicit `voting_networks` configuration lives in `probe/networks.py` and `trigger_v1_multi_network_draft.json` until founder/actuarial sign-off.
+- **Official scoring lives in `nimbus-app`:** This repository's `trigger_v1*.json` files are **not** the frozen Nov 30 (`1-2026-11-30`) or Dec 26 (`1-2026-12-26`) rules; official scoring runs in private `nimbus-app`. Neither the frozen files in `nimbus-app` nor `trigger_v1.json` / `trigger_v1_rolling.json` here are modified.
+- **Tamper-evidence assumption:** Hash-chained records and public keys are **tamper-evident only if the `main` and `data` branches are branch-protected** (preventing force-pushes or silent key replacement).
 - **Promotion bar:** A shadow network may be promoted to `voting_networks` **only after 14 consecutive days at >=95% per-minute coverage** with a valid signed chain.
 - **Forward-only change log:** Every promotion is recorded as a dated change-log entry and applied **going forward only**. Historical minutes are never re-scored under a new voter set.
 - **Per-minute voter attribution:** Every scored minute records which companies had usable voting data (`minute_voters` in `probe/detect.py`, surfaced in `status/latest.json` as `last_minute_voters`) so an earlier 2-company stretch is never compared as if it had 4 companies.
 - **Quorum under N >= 3 companies (open founder/actuary decision):** Actuary recommends keeping the floor at 2 failing companies AND requiring failing companies to outnumber healthy companies with usable data (so a 2-2 split does not fail), written generally for N companies.
 
 ## 3. Always-On VM Runner Design
+
+> **Status note:** `server/runner.py` is **pending owner approval** and is not yet present on this branch. `server/systemd/nimbus-probe.service` is intentionally left disabled until `server/runner.py` is added. `server/uploader.py`, `server/setup.sh`, `server/wait_chrony.sh`, systemd units, cloud-init, and `probe/detect.py` chrony filtering are implemented.
 
 - **Cadence:** 6 wall-clock-aligned rounds per minute (10 seconds apart), matching GitHub and Cloudflare.
 - **Local append-only spool:** One signed, hash-chained `.jsonl` file per minute written atomically to `/var/lib/nimbus-probe/spool`.

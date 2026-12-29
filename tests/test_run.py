@@ -69,3 +69,43 @@ def test_records_say_what_started_the_run(tmp_path, monkeypatch):
     recs = [r for k in store.list("runs/local/") for r in read_jsonl(store.get(k))]
     assert recs and all(r["started_by"] == "cloudflare-cron" for r in recs)
     assert verify(recs, load_public(public_b64(KEY))) == []
+
+
+def test_probe_regions_defaults_and_parsing():
+    from probe.checks import probe_regions, region_env
+    assert probe_regions({}) == ["us-east-1"]
+    assert probe_regions({"PROBE_REGIONS": "  "}) == ["us-east-1"]
+    assert probe_regions({"PROBE_REGIONS": "us-east-1, us-west-2, eu-west-1, us-west-2"}) == [
+        "us-east-1", "us-west-2", "eu-west-1"
+    ]
+    env = {"PROBE_BUCKET": "base-b", "PROBE_BUCKET_US_WEST_2": "west-b"}
+    assert region_env(env, "PROBE_BUCKET", "us-east-1") == "base-b"
+    assert region_env(env, "PROBE_BUCKET", "us-west-2") == "west-b"
+    assert region_env(env, "PROBE_BUCKET", "eu-west-1") == "base-b"
+
+
+def test_run_multi_region_keeps_single_chain_and_signed_targets(tmp_path):
+    store = LocalStore(tmp_path)
+    clock, sleep = fake_clock(1793714700.0)
+    by_region = {
+        "us-east-1": [("s3", "GetObject", ok)],
+        "us-west-2": [("s3", "GetObject", boom)],
+        "eu-west-1": [("s3", "GetObject", ok)],
+    }
+    n = run_minutes("local", 1, store, KEY, [], ("control", "HTTPS GET", ok),
+                    wait=True, clock=clock, sleep=sleep, rounds=2,
+                    regions=["us-east-1", "us-west-2", "eu-west-1"], checks_by_region=by_region)
+    # 2 rounds * 3 regions * (control + s3) = 12 records in one per-minute file and one chain
+    assert n == 12
+    runs = store.list("runs/local/")
+    assert len(runs) == 1
+    recs = read_jsonl(store.get(runs[0]))
+    assert [r["seq"] for r in recs] == list(range(1, 13))
+    assert verify(recs, load_public(public_b64(KEY))) == []
+    by_target = {}
+    for r in recs:
+        by_target.setdefault(r["target"], []).append(r)
+    assert sorted(by_target.keys()) == ["eu-west-1", "us-east-1", "us-west-2"]
+    assert all(r["ok"] for r in by_target["us-east-1"] if r["service"] == "s3")
+    assert all(not r["ok"] for r in by_target["us-west-2"] if r["service"] == "s3")
+    assert all(r["ok"] for r in by_target["eu-west-1"] if r["service"] == "s3")

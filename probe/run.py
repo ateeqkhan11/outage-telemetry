@@ -16,7 +16,7 @@ import platform
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from . import checks as chk
 from .chain import GENESIS, load_private, seal
@@ -47,7 +47,8 @@ def _label(text: str) -> str:
     return "".join(c for c in text if 32 <= ord(c) < 127)[:60]
 
 
-def probe_minute(network: str, checks: List[chk.Check], control: chk.Check, now: float) -> List[dict]:
+def probe_minute(network: str, checks: List[chk.Check], control: chk.Check, now: float,
+                 target: str = chk.TARGET_REGION, extra_fields: Optional[dict] = None) -> List[dict]:
     """Run the control check and every AWS check in parallel; return unsealed records."""
     everything = [control] + checks
     with ThreadPoolExecutor(len(everything)) as ex:
@@ -58,17 +59,31 @@ def probe_minute(network: str, checks: List[chk.Check], control: chk.Check, now:
         extra["account"] = os.environ["PROBE_TARGET_ACCOUNT"]
     if os.environ.get("PROBE_STARTED_BY"):                    # what started this run (fix 3: the scheduler is logged)
         extra["started_by"] = _label(os.environ["PROBE_STARTED_BY"])
-    return [dict(v=RECORD_VERSION, network=network, host=host, target=chk.TARGET_REGION, service=svc, op=op,
+    if extra_fields:
+        extra.update(extra_fields)
+    return [dict(v=RECORD_VERSION, network=network, host=host, target=target, service=svc, op=op,
                  minute=_iso(now, minute=True), at=_iso(now), **extra, **out)
             for (svc, op, _), out in zip(everything, outcomes)]
 
 
 def run_minutes(network: str, minutes: int, store, key, checks: List[chk.Check], control: chk.Check,
                 wait: bool = True, clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
-                rounds: int = 1) -> int:
-    """Probe for `minutes` minutes, `rounds` times a minute (evenly spaced), one stored object per minute."""
+                rounds: int = 1, regions: Optional[List[str]] = None,
+                checks_by_region: Optional[Dict[str, List[chk.Check]]] = None) -> int:
+    """Probe for `minutes` minutes, `rounds` times a minute (evenly spaced), one stored object per minute.
+
+    By default probes `TARGET_REGION` (us-east-1) using `checks`, producing byte-identical records.
+    When `checks_by_region` (or `regions`) is supplied, probes each region one after another within each round
+    onto the same network chain, recording each region in the signed `target` field.
+    """
     head = json.loads(store.get(f"chains/{network}/head.json") or b"null") or {"seq": 0, "hash": GENESIS}
     seq, prev, written = head["seq"], head["hash"], 0
+    if checks_by_region is not None:
+        region_plan = [(reg, checks_by_region[reg]) for reg in (regions or list(checks_by_region.keys()))]
+    elif regions is not None:
+        region_plan = [(reg, checks) for reg in regions]
+    else:
+        region_plan = [(chk.TARGET_REGION, checks)]
     for i in range(minutes):
         if wait and (i > 0 or os.environ.get("PROBE_ALIGN", "1") == "1"):
             sleep(60 - (clock() % 60) + 0.5)                 # start each round just after the minute boundary
@@ -77,12 +92,14 @@ def run_minutes(network: str, minutes: int, store, key, checks: List[chk.Check],
         for k in range(rounds):
             if k:
                 sleep(max(0.0, now + k * 60 / rounds - clock()))
-            for rec in probe_minute(network, checks, control, clock() if k else now):
-                rec["minute"] = _iso(now, minute=True)        # every round in this minute belongs to it
-                seq += 1
-                r = seal(rec, prev, seq, key)
-                prev = r["hash"]
-                sealed.append(r)
+            for r_idx, (reg, reg_checks) in enumerate(region_plan):
+                rec_now = clock() if (k or r_idx) else now
+                for rec in probe_minute(network, reg_checks, control, rec_now, target=reg):
+                    rec["minute"] = _iso(now, minute=True)        # every round in this minute belongs to it
+                    seq += 1
+                    r = seal(rec, prev, seq, key)
+                    prev = r["hash"]
+                    sealed.append(r)
         day, hhmm = _iso(now)[:10], _iso(now)[11:16].replace(":", "")
         name = f"runs/{network}/{day}/{hhmm}.jsonl"
         if store.get(name) is not None:                      # never overwrite; can only happen if runs overlap
@@ -97,18 +114,29 @@ def run_minutes(network: str, minutes: int, store, key, checks: List[chk.Check],
 
 def main(argv: Optional[List[str]] = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--network", required=True, help="probe network name: github, azure, cloudflare, gcp, local")
+    ap.add_argument("--network", required=True, help="probe network name: github, azure, cloudflare, gcp, oracle-a, oracle-b, local")
     ap.add_argument("--minutes", type=int, default=1)
     ap.add_argument("--local", help="write to this folder instead of R2")
     ap.add_argument("--no-wait", action="store_true", help="probe immediately instead of on minute boundaries")
     ap.add_argument("--rounds", type=int, default=int(os.environ.get("PROBE_ROUNDS", "6")),
                     help="checks per service per minute, evenly spaced (default 6, every 10 seconds)")
+    ap.add_argument("--regions", help="comma-separated AWS regions to probe (default PROBE_REGIONS env or us-east-1)")
     a = ap.parse_args(argv)
     seed = os.environ.get("PROBE_SIGNING_KEY")
     if not seed:
         raise SystemExit("PROBE_SIGNING_KEY is not set (make one with: python scripts/genkey.py --network NAME)")
-    run_minutes(a.network, a.minutes, open_store(a.local), load_private(seed), chk.aws_checks(), chk.control_check(),
-                wait=not a.no_wait, rounds=max(1, a.rounds))
+    env = dict(os.environ)
+    if a.regions:
+        env["PROBE_REGIONS"] = a.regions
+    regions = chk.probe_regions(env)
+    if regions == [chk.TARGET_REGION]:
+        run_minutes(a.network, a.minutes, open_store(a.local), load_private(seed), chk.aws_checks(env),
+                    chk.control_check(env), wait=not a.no_wait, rounds=max(1, a.rounds))
+    else:
+        by_reg = {reg: chk.aws_checks(env, region=reg) for reg in regions}
+        run_minutes(a.network, a.minutes, open_store(a.local), load_private(seed), [],
+                    chk.control_check(env), wait=not a.no_wait, rounds=max(1, a.rounds),
+                    regions=regions, checks_by_region=by_reg)
 
 
 if __name__ == "__main__":

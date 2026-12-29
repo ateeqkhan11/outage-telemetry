@@ -1,4 +1,4 @@
-"""The checks one probe network runs every minute: five AWS us-east-1 API calls plus one control check.
+"""The checks one probe network runs every minute: five AWS API calls plus one control check.
 
 The control check calls a site outside AWS (and outside the probe's own host where possible). If it fails too,
 the probe's own connection is the problem, so that minute is marked "probe down" rather than counted as an AWS
@@ -8,10 +8,13 @@ Each check is a plain function that raises on failure. To use SRE's probe script
 with its calls; `run_check` and the record format stay the same.
 
 Settings come from environment variables (see README):
+  PROBE_REGIONS                    comma-separated AWS regions to probe (default us-east-1)
   PROBE_BUCKET, PROBE_OBJECT_KEY   S3 object to read (default probe.txt)
   PROBE_TABLE, PROBE_TABLE_KEY     DynamoDB table and the item key as JSON, e.g. {"pk": {"S": "probe"}}
   PROBE_FUNCTION                   Lambda function name
   PROBE_CONTROL_URL                control site (default Google's 204 endpoint)
+For non-default regions, region-specific overrides (e.g. PROBE_BUCKET_US_WEST_2) take precedence over the base
+PROBE_* variable when set.
 AWS credentials come from the usual AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY.
 """
 from __future__ import annotations
@@ -20,7 +23,7 @@ import json
 import os
 import time
 import urllib.request
-from typing import Callable, Dict, List, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 TARGET_REGION = "us-east-1"
 CONTROL_URL = "https://www.google.com/generate_204"
@@ -29,28 +32,58 @@ TIMEOUT_S = 5
 Check = Tuple[str, str, Callable[[], None]]          # (service, operation, function that raises on failure)
 
 
-def aws_checks(env: Dict[str, str] = os.environ) -> List[Check]:
+def probe_regions(env: Mapping[str, str] = os.environ) -> List[str]:
+    """Parse PROBE_REGIONS (comma-separated, default us-east-1) while preserving order and removing duplicates."""
+    raw = env.get("PROBE_REGIONS", "")
+    if not raw.strip():
+        return [TARGET_REGION]
+    seen = set()
+    out: List[str] = []
+    for item in raw.split(","):
+        reg = item.strip()
+        if reg and reg not in seen:
+            seen.add(reg)
+            out.append(reg)
+    return out or [TARGET_REGION]
+
+
+def region_env(env: Mapping[str, str], name: str, region: str = TARGET_REGION, default: Optional[str] = None) -> str:
+    """Read a PROBE_* setting, preferring a region-suffixed override (e.g. PROBE_BUCKET_US_WEST_2) when set."""
+    suffix = region.upper().replace("-", "_")
+    suffixed = f"{name}_{suffix}"
+    if suffixed in env and env[suffixed]:
+        return env[suffixed]
+    if default is None:
+        return env[name]
+    return env.get(name, default)
+
+
+def aws_checks(env: Mapping[str, str] = os.environ, region: str = TARGET_REGION) -> List[Check]:
     import boto3
     from botocore.config import Config
 
     # one attempt, short timeouts: retries would hide exactly the failures we are here to record
-    cfg = Config(region_name=TARGET_REGION, connect_timeout=3, read_timeout=TIMEOUT_S,
+    cfg = Config(region_name=region, connect_timeout=3, read_timeout=TIMEOUT_S,
                  retries={"max_attempts": 1, "mode": "standard"})
     s3 = boto3.client("s3", config=cfg)
     ddb = boto3.client("dynamodb", config=cfg)
     lam = boto3.client("lambda", config=cfg)
     ec2 = boto3.client("ec2", config=cfg)
-    sts = boto3.client("sts", config=cfg, endpoint_url=f"https://sts.{TARGET_REGION}.amazonaws.com")
-    key = json.loads(env.get("PROBE_TABLE_KEY", '{"pk": {"S": "probe"}}'))
+    sts = boto3.client("sts", config=cfg, endpoint_url=f"https://sts.{region}.amazonaws.com")
+    bucket = region_env(env, "PROBE_BUCKET", region)
+    obj_key = region_env(env, "PROBE_OBJECT_KEY", region, "probe.txt")
+    table = region_env(env, "PROBE_TABLE", region)
+    key = json.loads(region_env(env, "PROBE_TABLE_KEY", region, '{"pk": {"S": "probe"}}'))
+    fn_name = region_env(env, "PROBE_FUNCTION", region)
 
     def s3_get():
-        s3.get_object(Bucket=env["PROBE_BUCKET"], Key=env.get("PROBE_OBJECT_KEY", "probe.txt"))["Body"].read()
+        s3.get_object(Bucket=bucket, Key=obj_key)["Body"].read()
 
     def ddb_get():
-        ddb.get_item(TableName=env["PROBE_TABLE"], Key=key)
+        ddb.get_item(TableName=table, Key=key)
 
     def lambda_invoke():
-        r = lam.invoke(FunctionName=env["PROBE_FUNCTION"], Payload=b"{}")
+        r = lam.invoke(FunctionName=fn_name, Payload=b"{}")
         if r.get("FunctionError"):
             raise RuntimeError("FunctionError:" + r["FunctionError"])
 
@@ -64,7 +97,7 @@ def aws_checks(env: Dict[str, str] = os.environ) -> List[Check]:
             ("ec2", "DescribeInstances", ec2_describe), ("sts", "GetCallerIdentity", sts_identity)]
 
 
-def control_check(env: Dict[str, str] = os.environ) -> Check:
+def control_check(env: Mapping[str, str] = os.environ) -> Check:
     url = env.get("PROBE_CONTROL_URL", CONTROL_URL)
 
     def get():

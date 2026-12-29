@@ -182,7 +182,12 @@ export default {
     if (req.method !== "GET") return json({ error: "read only" }, 405);
     await ensureSchema(env.DB);
     if (url.pathname === "/head") return json(await getHead(env.DB));
-    if (url.pathname === "/deadman") return json(await checkDeadman(env, new Date(), fetch, { sendAlert: false }));
+    if (url.pathname === "/deadman") {
+      // Requires "Authorization: Bearer <DEADMAN_TOKEN>"; otherwise behave as if the endpoint does not exist.
+      const auth = req.headers.get("Authorization") || "";
+      if (!env.DEADMAN_TOKEN || auth !== `Bearer ${env.DEADMAN_TOKEN}`) return json({ error: "not found" }, 404);
+      return json(await checkDeadman(env, new Date(), fetch, { sendAlert: false }));
+    }
     if (url.pathname === "/runs") {
       const day = url.searchParams.get("day") || "";
       if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return json({ error: "day=YYYY-MM-DD required" }, 400);

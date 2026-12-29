@@ -21,3 +21,21 @@ PROBE_FUNCTION = "outage-probe-hello"
 CONTROL_URL = "https://www.google.com/generate_204"
 DISPATCH_REPO = "ateeqkhan11/outage-telemetry"   # starts the GitHub probe every 5 min (needs secret GITHUB_DISPATCH_TOKEN)
 PROBE_ROUNDS = "6"           # checks per service per minute (every 10 seconds)
+
+# --- Dead-man check (code only; not deployed). Uncomment and fill in when enabling it. ---
+# [[r2_buckets]]
+# binding = "PROBE_R2"                 # read access to the bucket holding chains/<net>/head.json for gcp/oracle-a/oracle-b
+# bucket_name = "REPLACE_R2_BUCKET"
+#
+# [[kv_namespaces]]
+# binding = "DEADMAN_KV"               # optional: stores delivered/pending alert state (falls back to D1, then memory)
+# id = "REPLACE_KV_NAMESPACE_ID"
+#
+# [vars] additions:
+# DEADMAN_ENABLED = "1"
+# DEADMAN_HEADS_BASE_URL = "https://raw.githubusercontent.com/ateeqkhan11/outage-telemetry/data"   # raw URL of the data branch (github heads)
+# DEADMAN_MONITORED_JSON = '{"github":{"start_date":"2026-11-30","max_age_s":900},"cloudflare":{"start_date":"2026-11-30","max_age_s":300},"gcp":{"start_date":null},"oracle-a":{"start_date":null},"oracle-b":{"start_date":null}}'
+#
+# Secrets (npx wrangler secret put ...):
+# DEADMAN_WEBHOOK_URL   where state-change alerts are posted
+# DEADMAN_TOKEN         bearer token required for GET /deadman (without it the endpoint returns 404)

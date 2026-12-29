@@ -4,6 +4,8 @@
 // - Thresholds: age > 300 s (5 min) by default, and age > 900 s (15 min) for github.
 // - Reads github heads strictly from the data branch URL (never R2); cloudflare from D1; VM networks from R2.
 // - Alerts ONLY on state transitions (ok -> stale or stale -> ok), stored in KV (DEADMAN_KV), D1 (DB),
+//   and saves the delivered state only after the webhook succeeds; undelivered alerts stay pending and are
+//   retried on the next scheduled run (with no webhook configured the alert stays pending and is logged loudly).
 //   or in-memory fallback (note: Worker isolate restarts reset in-memory state).
 // - GET /deadman calls checkDeadman with { sendAlert: false } and is strictly read-only (never sends webhooks).
 
@@ -67,25 +69,39 @@ async function readHead(net, env, fetchImpl) {
   return null;
 }
 
+function normalizeState(raw) {
+  const out = {};
+  for (const [net, v] of Object.entries(raw || {})) {
+    if (v && typeof v === "object") out[net] = { stale: Boolean(v.stale), pending: Boolean(v.pending) };
+    else out[net] = { stale: Boolean(v), pending: false };
+  }
+  return out;
+}
+
 async function loadPrevState(env) {
   if (env.DEADMAN_KV && typeof env.DEADMAN_KV.get === "function") {
     const raw = await env.DEADMAN_KV.get("deadman:state");
-    return { backend: "kv", state: raw ? JSON.parse(raw) : {} };
+    return { backend: "kv", state: normalizeState(raw ? JSON.parse(raw) : {}) };
   }
   if (env.DB && typeof env.DB.prepare === "function" && env.DEADMAN_USE_D1_STATE !== "0") {
     try {
       await env.DB.prepare(
         "CREATE TABLE IF NOT EXISTS deadman_state (network TEXT PRIMARY KEY, stale INTEGER NOT NULL, updated_at TEXT NOT NULL)"
       ).run();
-      const res = await env.DB.prepare("SELECT network, stale FROM deadman_state").all();
+      try {
+        await env.DB.prepare("ALTER TABLE deadman_state ADD COLUMN pending INTEGER NOT NULL DEFAULT 0").run();
+      } catch {
+        // column already exists
+      }
+      const res = await env.DB.prepare("SELECT network, stale, pending FROM deadman_state").all();
       const state = {};
-      for (const row of res.results || []) state[row.network] = Boolean(row.stale);
+      for (const row of res.results || []) state[row.network] = { stale: Boolean(row.stale), pending: Boolean(row.pending) };
       return { backend: "d1", state };
     } catch {
       // Fall through to in-memory if DB stub doesn't support full SQL
     }
   }
-  return { backend: "memory", state: Object.fromEntries(memoryState.entries()) };
+  return { backend: "memory", state: normalizeState(Object.fromEntries(memoryState.entries())) };
 }
 
 async function saveState(env, backend, nextState, nowIso) {
@@ -94,16 +110,16 @@ async function saveState(env, backend, nextState, nowIso) {
     return;
   }
   if (backend === "d1" && env.DB) {
-    for (const [net, isStale] of Object.entries(nextState)) {
+    for (const [net, v] of Object.entries(nextState)) {
       await env.DB.prepare(
-        "INSERT INTO deadman_state (network, stale, updated_at) VALUES (?, ?, ?) ON CONFLICT(network) DO UPDATE SET stale = excluded.stale, updated_at = excluded.updated_at"
-      ).bind(net, isStale ? 1 : 0, nowIso).run();
+        "INSERT INTO deadman_state (network, stale, pending, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(network) DO UPDATE SET stale = excluded.stale, pending = excluded.pending, updated_at = excluded.updated_at"
+      ).bind(net, v.stale ? 1 : 0, v.pending ? 1 : 0, nowIso).run();
     }
     return;
   }
   memoryState.clear();
-  for (const [net, isStale] of Object.entries(nextState)) {
-    memoryState.set(net, Boolean(isStale));
+  for (const [net, v] of Object.entries(nextState)) {
+    memoryState.set(net, { stale: Boolean(v.stale), pending: Boolean(v.pending) });
   }
 }
 
@@ -162,6 +178,7 @@ export async function checkDeadman(env, now = new Date(), fetchImpl = fetch, opt
 
   const transitions = [];
   let stateBackend = "none";
+  let alertDelivered = null;
 
   if (sendAlert) {
     const loaded = await loadPrevState(env);
@@ -169,38 +186,66 @@ export async function checkDeadman(env, now = new Date(), fetchImpl = fetch, opt
     const prev = loaded.state;
     const next = {};
     for (const [net, info] of Object.entries(report)) {
-      const wasStale = Boolean(prev[net]);
+      const p = prev[net] || { stale: false, pending: false };
       const nowStale = Boolean(info.stale);
-      next[net] = nowStale;
-      if (nowStale !== wasStale) {
-        transitions.push({ network: net, from: wasStale ? "stale" : "ok", to: nowStale ? "stale" : "ok", reason: info.reason });
+      // A transition since the last DELIVERED state, or an alert that is still pending delivery.
+      const changed = nowStale !== Boolean(p.stale);
+      const needsAlert = changed || Boolean(p.pending);
+      next[net] = { stale: Boolean(p.stale), pending: needsAlert };
+      if (needsAlert) {
+        transitions.push({
+          network: net,
+          from: p.stale ? "stale" : "ok",
+          to: nowStale ? "stale" : "ok",
+          reason: info.reason,
+          retry: Boolean(p.pending),
+        });
+      }
+      next[net].observed = nowStale;
+    }
+
+    if (transitions.length > 0) {
+      if (!env.DEADMAN_WEBHOOK_URL) {
+        alertDelivered = false;
+        console.error(
+          "ALERT: deadman state change NOT delivered (DEADMAN_WEBHOOK_URL is not configured); keeping alert pending:",
+          transitions.map((t) => `${t.network} ${t.from}->${t.to}`).join(", ")
+        );
+      } else {
+        try {
+          const r = await fetchImpl(env.DEADMAN_WEBHOOK_URL, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "User-Agent": "outage-telemetry-deadman" },
+            body: JSON.stringify({ checked_at: now.toISOString(), stale, transitions, networks: report }),
+            signal: AbortSignal.timeout(10000),
+          });
+          alertDelivered = Boolean(r && r.ok);
+          if (!alertDelivered) console.error(`ALERT: deadman webhook failed: HTTP ${r && r.status}; will retry next run`);
+        } catch (e) {
+          alertDelivered = false;
+          console.error("ALERT: deadman webhook failed:", e.message || e, "; will retry next run");
+        }
       }
     }
-    await saveState(env, stateBackend, next, now.toISOString());
+
+    // Save the delivered state only after the webhook succeeds. Otherwise keep the previous delivered
+    // state and mark the alert pending so the next scheduled run retries it.
+    const saved = {};
+    for (const [net, v] of Object.entries(next)) {
+      if (transitions.length === 0 || alertDelivered) saved[net] = { stale: v.observed, pending: false };
+      else saved[net] = { stale: v.stale, pending: v.pending };
+    }
+    await saveState(env, stateBackend, saved, now.toISOString());
   }
 
-  const result = {
+  return {
     checked_at: now.toISOString(),
     ok: stale.length === 0,
     stale,
     skipped,
     transitions,
+    alert_delivered: alertDelivered,
     state_backend: stateBackend,
     networks: report,
   };
-
-  if (sendAlert && transitions.length > 0 && env.DEADMAN_WEBHOOK_URL) {
-    try {
-      await fetchImpl(env.DEADMAN_WEBHOOK_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "User-Agent": "outage-telemetry-deadman" },
-        body: JSON.stringify(result),
-        signal: AbortSignal.timeout(10000),
-      });
-    } catch (e) {
-      console.error("deadman webhook failed:", e.message || e);
-    }
-  }
-
-  return result;
 }

@@ -41,10 +41,11 @@ const fakeKV = {
 };
 
 const webhookPayloads = [];
+let webhookOk = true;
 const fakeFetch = async (url, init) => {
   if (url === "https://alerts.example/hook") {
     webhookPayloads.push(JSON.parse(init.body));
-    return { ok: true, status: 200 };
+    return webhookOk ? { ok: true, status: 200 } : { ok: false, status: 500 };
   }
   if (url.endsWith("/chains/github/head.json")) {
     // 10 minutes old (600s): ok for github (15 min = 900s threshold)
@@ -97,5 +98,37 @@ assert.equal(s3.ok, true);
 assert.equal(s3.transitions.length, 1);
 assert.equal(s3.transitions[0].to, "ok");
 assert.equal(webhookPayloads.length, 2);
+
+
+// 5. Webhook failure: state is NOT saved as delivered; the alert stays pending and is retried next run.
+kvStore.clear();
+webhookPayloads.length = 0;
+fakeR2.data["chains/gcp/head.json"] = JSON.stringify({ seq: 102, hash: "abc3", at: "2026-12-29T12:00:00.000Z" }); // stale again
+webhookOk = false;
+const f1 = await checkDeadman(env, now, fakeFetch, { sendAlert: true });
+assert.equal(f1.alert_delivered, false);
+assert.equal(webhookPayloads.length, 1);
+webhookOk = true;
+const f2 = await checkDeadman(env, now, fakeFetch, { sendAlert: true });
+assert.equal(f2.transitions.length, 1);
+assert.equal(f2.transitions[0].retry, true);
+assert.equal(f2.alert_delivered, true);
+assert.equal(webhookPayloads.length, 2);
+const f3 = await checkDeadman(env, now, fakeFetch, { sendAlert: true });
+assert.equal(f3.transitions.length, 0);
+assert.equal(webhookPayloads.length, 2);
+
+// 6. No webhook configured: alert stays pending and is logged loudly.
+kvStore.clear();
+const envNoHook = { ...env, DEADMAN_WEBHOOK_URL: undefined };
+const errs = [];
+const origErr = console.error;
+console.error = (...a) => errs.push(a.join(" "));
+const n1 = await checkDeadman(envNoHook, now, fakeFetch, { sendAlert: true });
+const n2 = await checkDeadman(envNoHook, now, fakeFetch, { sendAlert: true });
+console.error = origErr;
+assert.equal(n1.alert_delivered, false);
+assert.equal(n2.transitions.length, 1); // still pending -> retried
+assert.ok(errs.some((e) => e.includes("DEADMAN_WEBHOOK_URL is not configured")));
 
 console.log("deadman test passed");

@@ -80,3 +80,13 @@ On each VM (`gcp`, `oracle-a`, `oracle-b`):
    chronyc tracking
    ```
 5. Confirm minute files appear in R2 and are pulled into the `data` branch by GitHub Actions in **shadow mode**.
+
+---
+
+## Step 6: Turn On Dead-Man Monitoring for Each VM (once it is running)
+
+The dead-man check (code only, not deployed) ignores a VM network until it has a `start_date`.
+1. After `gcp`, `oracle-a`, or `oracle-b` is running and uploading, note that day's UTC date.
+2. In `workers/wrangler.toml`, set that network's `start_date` in `DEADMAN_MONITORED_JSON` (for example `"gcp":{"start_date":"2027-01-10","max_age_s":300}`).
+3. Set `DEADMAN_HEADS_BASE_URL` to the raw URL of the data branch, bind `PROBE_R2`, and set the `DEADMAN_WEBHOOK_URL` and `DEADMAN_TOKEN` secrets.
+4. Deploying the Worker is a separate decision; nothing here deploys it.

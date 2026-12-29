@@ -38,6 +38,7 @@ SERVER_NETWORKS = ("gcp", "oracle-a", "oracle-b")
 SLOT_S = 10
 CLOSE_DELAY_S = 2.0
 IDLE_WATCHDOG_S = 15.0
+SLOT_LATE_TOLERANCE_S = 1.0
 DEFAULT_SPOOL = "/var/lib/nimbus-probe/spool"
 CREDENTIAL_ERRORS = {
     "NoCredentialsError", "PartialCredentialsError", "CredentialRetrievalError", "UnauthorizedSSOTokenError",
@@ -544,6 +545,12 @@ class Runner:
             self._sleep_until(slot)
             if self.stop:
                 break
+            late = self.clock() - slot
+            if late > SLOT_LATE_TOLERANCE_S:
+                # Delayed wakeup: never run an old slot late. Skip it and wait for the next slot.
+                log(f"{self.network}: woke {int(late * 1000)} ms after slot {iso_ms(slot)}; skipping it (never run a slot late)", err=True)
+                slot += SLOT_S
+                continue
             self.close_before_round(slot)
             self.run_round(slot)
             if max_rounds is not None and self.rounds_run >= max_rounds:

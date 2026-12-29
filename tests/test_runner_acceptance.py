@@ -461,3 +461,27 @@ def test_gap_marker_uses_minute_of_first_resumed_round(tmp_path):
     assert len(gaps) == 1
     assert gaps[0]["minute"] == "2026-12-29T12:02Z"
     assert gaps[0]["gap_from"] == "2026-12-29T12:01Z" and gaps[0]["gap_to"] == "2026-12-29T12:01Z"
+
+
+def test_delayed_wakeup_skips_late_slot(tmp_path):
+    """SRE final QA item 10: a wakeup more than the tolerance after a slot skips that slot."""
+    r = make(tmp_path)
+    real_sleep = r.fc.sleep
+    state = {"n": 0}
+
+    def sleepy(sec):
+        state["n"] += 1
+        real_sleep(sec)
+        if state["n"] == 3:
+            r.fc.t += 4.0          # delayed wakeup, 4 s past the slot
+    r.sleep = sleepy
+    run_rounds(r, 4)
+    recs = [x for _, rs in read_all(tmp_path / "spool") for x in rs]
+    slots = sorted({x["at"][11:19] for x in recs})
+    rounds = sorted({(x["minute"], x["round"]) for x in recs})
+    assert len(rounds) == 4
+    # no round starts more than the tolerance after its slot second
+    for x in recs:
+        at_s = int(x["at"][17:19])
+        slot_s = x["round"] * 10
+        assert 0 <= at_s - slot_s <= 1, (x["at"], x["round"])

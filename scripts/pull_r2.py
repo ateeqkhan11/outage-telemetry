@@ -2,10 +2,15 @@
 
   python scripts/pull_r2.py --store store --networks gcp,oracle-a,oracle-b [--retention-days 14]
 
-On every pass, compares the remote listing with the local files for every day inside the retention window
-(default 14 days, `--retention-days` or `PULL_R2_RETENTION_DAYS`). No day is ever marked permanently
-complete, so a file that appears late in an older day is still copied. Files already present locally with
-identical bytes are skipped; a file whose bytes differ from the local copy is refused.
+On every pass, lists the remote files for every day inside the retention window (default 14 days,
+`--retention-days` or `PULL_R2_RETENTION_DAYS`) and downloads only the files that are missing locally.
+Files already present locally are not downloaded again (minute files are create-only in R2, so their bytes
+do not change).
+
+A cursor per network (`chains/<net>/pull_cursor.json`) records the oldest day from which every later pass
+must keep listing. After a successful pass it is moved forward to the start of the retention window, so a
+later pass after a long gap still lists the days that have since fallen out of the window. Days are never
+marked permanently complete inside the window, so a file that appears late in an older day is still copied.
 
 Then advances `chains/<net>/head.json` along the canonical chain chosen by `probe/chainpick.py`, which
 follows prev/seq links (suffixed files such as `1200-5.jsonl` can be the real continuation). Only local
@@ -72,10 +77,20 @@ def pull_network(
     now = now or datetime.now(timezone.utc)
     oldest = (now - timedelta(days=max(1, retention_days) - 1)).strftime("%Y-%m-%d")
 
+    cursor_path = dst / "chains" / network / "pull_cursor.json"
+    start = oldest
+    if cursor_path.exists():
+        try:
+            saved = json.loads(cursor_path.read_text()).get("from_day")
+            if isinstance(saved, str) and DAY_RE.match(saved) and saved < start:
+                start = saved
+        except (OSError, ValueError, AttributeError):
+            pass
+
     days_by_remote: Dict[str, List[str]] = {}
     for key in sorted(remote_store.list(f"runs/{network}/")):
         parts = key.split("/")
-        if len(parts) == 4 and DAY_RE.match(parts[2]) and parts[3].endswith(".jsonl") and parts[2] >= oldest:
+        if len(parts) == 4 and DAY_RE.match(parts[2]) and parts[3].endswith(".jsonl") and parts[2] >= start:
             days_by_remote.setdefault(parts[2], []).append(key)
 
     copied = 0
@@ -83,10 +98,7 @@ def pull_network(
         for key in sorted(days_by_remote[day]):
             out = dst / key
             if out.exists():
-                data = remote_store.get(key)
-                if data is None or out.read_bytes() == data:
-                    continue                                   # already present with identical bytes
-                raise ValueError(f"refusing to overwrite {key}: remote bytes differ from existing local copy")
+                continue                                       # already local: never downloaded again
             data = remote_store.get(key)
             if data is None:
                 continue
@@ -97,6 +109,10 @@ def pull_network(
             copied += 1
 
     _advance_head_linked(dst, network)
+    cursor_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cursor_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"from_day": oldest}))
+    tmp.replace(cursor_path)
     return copied
 
 

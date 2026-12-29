@@ -82,7 +82,50 @@ def test_pull_r2_fork_at_seq_102_never_becomes_head_and_prune_keeps_main(tmp_pat
     assert (dst / "archive/forks/gcp/2026-12-29/1159-101.jsonl").exists()
 
 
-def test_pull_r2_refuses_differing_bytes_and_isolates_network_errors(tmp_path):
+class CountingStore(LocalStore):
+    def __init__(self, root):
+        super().__init__(root)
+        self.gets = []
+
+    def get(self, key):
+        self.gets.append(key)
+        return super().get(key)
+
+
+def test_pull_r2_downloads_only_missing_files(tmp_path):
+    """SRE final QA item 1: files already local are not downloaded again."""
+    remote = CountingStore(tmp_path / "r2")
+    dst = tmp_path / "store"
+    for i, hhmm in enumerate(("0100", "0101", "0102")):
+        recs, _ = _linked_recs("gcp", "2026-12-29", hhmm, 1 + 2 * i, 2, GENESIS)
+        remote.put(f"runs/gcp/2026-12-29/{hhmm}.jsonl", to_jsonl(recs))
+    assert pull_network(remote, dst, "gcp", now=NOW) == 3
+    remote.gets.clear()
+    assert pull_network(remote, dst, "gcp", now=NOW) == 0
+    assert remote.gets == []
+    recs, _ = _linked_recs("gcp", "2026-12-29", "0103", 7, 2, GENESIS)
+    remote.put("runs/gcp/2026-12-29/0103.jsonl", to_jsonl(recs))
+    remote.gets.clear()
+    assert pull_network(remote, dst, "gcp", now=NOW) == 1
+    assert remote.gets == ["runs/gcp/2026-12-29/0103.jsonl"]
+
+
+def test_pull_r2_cursor_recovers_days_older_than_window_after_long_gap(tmp_path):
+    """SRE final QA item 1: a day that falls out of the 14-day window while pulling was stopped is still pulled."""
+    remote = LocalStore(tmp_path / "r2")
+    dst = tmp_path / "store"
+    recs, h1 = _linked_recs("gcp", "2026-12-20", "0100", 1, 2, GENESIS)
+    remote.put("runs/gcp/2026-12-20/0100.jsonl", to_jsonl(recs))
+    assert pull_network(remote, dst, "gcp", now=datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)) == 1
+    late, _ = _linked_recs("gcp", "2026-12-21", "0100", 3, 2, h1)
+    remote.put("runs/gcp/2026-12-21/0100.jsonl", to_jsonl(late))
+    # Pulling resumes 20 days later; 2026-12-21 is outside the 14-day window but behind the cursor.
+    later = datetime(2027, 1, 9, 12, 0, tzinfo=timezone.utc)
+    assert pull_network(remote, dst, "gcp", now=later) == 1
+    assert (dst / "runs/gcp/2026-12-21/0100.jsonl").exists()
+
+
+def test_pull_r2_existing_local_file_is_kept_and_isolates_network_errors(tmp_path):
     remote = LocalStore(tmp_path / "r2")
     dst = tmp_path / "store"
     # oracle-a has a byte mismatch
@@ -98,7 +141,9 @@ def test_pull_r2_refuses_differing_bytes_and_isolates_network_errors(tmp_path):
     remote.put("runs/gcp/2026-12-29/1100.jsonl", to_jsonl(gcp_recs))
 
     counts, errors = pull_networks(remote, dst, ["oracle-a", "gcp"], now=NOW)
-    assert "oracle-a" in errors and "differ" in errors["oracle-a"]
+    # Present locally: not downloaded, so the local copy is kept as is.
+    counts2, errors2 = pull_networks(remote, dst, ["oracle-a"], now=NOW)
+    assert errors2 == {} and counts2["oracle-a"] == 0
     assert counts["gcp"] == 1
     assert (dst / key_a).read_bytes() == to_jsonl(orig)
     assert (dst / "runs/gcp/2026-12-29/1100.jsonl").exists()

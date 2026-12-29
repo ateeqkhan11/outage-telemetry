@@ -3,7 +3,8 @@ from pathlib import Path
 
 from probe.detect import detect, minute_states
 
-CFG = json.loads((Path(__file__).parent.parent / "trigger_v1.json").read_text())
+RAW_CFG = json.loads((Path(__file__).parent.parent / "trigger_v1.json").read_text())
+CFG = {**RAW_CFG, "voting_networks": ["github", "azure", "cloudflare", "gcp"]}
 
 
 def recs(network, minute, control=True, **svc):
@@ -57,7 +58,7 @@ def test_auth_errors_prove_the_service_was_up():
 
 def test_rolling_rule_catches_a_partial_outage_the_minute_rule_misses():
     import random
-    rolling = json.loads((Path(__file__).parent.parent / "trigger_v1_rolling.json").read_text())
+    rolling = {**json.loads((Path(__file__).parent.parent / "trigger_v1_rolling.json").read_text()), "voting_networks": ["cloudflare", "gcp"]}
     rng = random.Random(1)
     rs = []
     for i in range(150):
@@ -138,3 +139,18 @@ def test_oracle_a_and_oracle_b_pool_into_one_company_when_promoted():
     # oracle-a and oracle-b both fail, but cloudflare is healthy -> still only 1 failing company (oracle) -> up.
     rs = recs("oracle-a", m(0), s3=False) + recs("oracle-b", m(0), s3=False) + recs("cloudflare", m(0))
     assert minute_states(rs, promoted)[m(0)]["s3"] == "up"
+
+
+def test_default_voting_list_blocks_shadow_and_unknown_without_voting_networks_key():
+    # Frozen trigger_v1.json has no voting_networks key: only github and cloudflare may vote.
+    rs = (
+        recs("github", m(0))
+        + recs("cloudflare", m(0))
+        + recs("gcp", m(0), s3=False)
+        + recs("oracle-a", m(0), s3=False)
+        + recs("unknown-net", m(0), s3=False)
+    )
+    assert minute_states(rs, RAW_CFG)[m(0)]["s3"] == "up"
+    # Without github, cloudflare + failing gcp + failing oracle-a + failing unknown-net is only 1 voter -> unknown.
+    rs2 = recs("cloudflare", m(0), s3=False) + recs("gcp", m(0), s3=False) + recs("oracle-a", m(0), s3=False) + recs("unknown-net", m(0), s3=False)
+    assert minute_states(rs2, RAW_CFG)[m(0)]["s3"] == "unknown"

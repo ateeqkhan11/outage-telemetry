@@ -33,7 +33,7 @@ def _signed_minute(network, minute, seq0, prev):
 
 
 def test_unsynced_or_drifted_clock_marks_round_unusable():
-    cfg = {"region": "us-east-1", "services": ["s3"], "operators": {"oracle-a": "oracle"}, "operators_required": 2}
+    cfg = {"region": "us-east-1", "services": ["s3"], "operators": {"oracle-a": "oracle"}, "voting_networks": ["oracle-a"], "operators_required": 2}
     base = [
         {"network": "oracle-a", "minute": "2026-11-03T14:05Z", "at": "2026-11-03T14:05:00.000Z",
          "target": "us-east-1", "service": "control", "ok": True, "clock_synced": True, "clock_offset_ms": 1500},

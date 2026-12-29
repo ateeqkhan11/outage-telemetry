@@ -118,3 +118,37 @@ def test_status_records_shadow_networks_without_voting(tmp_path):
     assert s["networks"]["gcp"]["operator"] == "google" and s["networks"]["gcp"]["coverage_pct"] >= 95
     assert s["networks"]["oracle-a"]["operator"] == "oracle" and s["networks"]["oracle-a"]["role"] == "shadow"
     assert s["networks"]["oracle-b"]["operator"] == "oracle" and s["networks"]["oracle-b"]["role"] == "shadow"
+
+
+def test_frozen_rolling_config_unchanged_with_failing_shadow_records(tmp_path):
+    # Frozen trigger_v1_rolling.json has NO voting_networks key.
+    assert "voting_networks" not in CFG
+    mins = minutes(24)
+
+    store_base = LocalStore(tmp_path / "base")
+    store_shadow = LocalStore(tmp_path / "with_shadow")
+    for net in ("github", "cloudflare"):
+        data = to_jsonl([dict(r, target="us-east-1") for r in _records(net, mins)])
+        store_base.put(f"runs/{net}/2026-11-22/all.jsonl", data)
+        store_shadow.put(f"runs/{net}/2026-11-22/all.jsonl", data)
+
+    for net in ("gcp", "oracle-a", "mystery-net"):
+        bad = [dict(r, target="us-east-1", ok=(r["service"] == "control"),
+                    kind=("ok" if r["service"] == "control" else "server_error"))
+               for r in _records(net, mins)]
+        store_shadow.put(f"runs/{net}/2026-11-22/all.jsonl", to_jsonl(bad))
+
+    base = build(store_base, str(tmp_path / "keys"), CFG, now=NOW)
+    with_shadow = build(store_shadow, str(tmp_path / "keys"), CFG, now=NOW)
+
+    assert with_shadow["overall"] == base["overall"] == "up"
+    assert with_shadow["can_decide"] == base["can_decide"] is True
+    assert with_shadow["readiness"] == base["readiness"]
+    assert with_shadow["independent_operators"] == base["independent_operators"] == ["cloudflare", "microsoft"]
+    assert with_shadow["outages"] == base["outages"] == []
+    assert with_shadow["voting_networks"] == base["voting_networks"] == ["cloudflare", "github"]
+    assert with_shadow["shadow_networks"] == ["gcp", "mystery-net", "oracle-a"]
+    for svc in CFG["services"]:
+        assert with_shadow["services"][svc]["state"] == base["services"][svc]["state"] == "up"
+        assert with_shadow["services"][svc]["uptime_pct"] == base["services"][svc]["uptime_pct"]
+        assert with_shadow["services"][svc]["minutes_judged"] == base["services"][svc]["minutes_judged"]

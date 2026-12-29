@@ -47,12 +47,27 @@ def probe_regions(env: Mapping[str, str] = os.environ) -> List[str]:
     return out or [TARGET_REGION]
 
 
-def region_env(env: Mapping[str, str], name: str, region: str = TARGET_REGION, default: Optional[str] = None) -> str:
-    """Read a PROBE_* setting, preferring a region-suffixed override (e.g. PROBE_BUCKET_US_WEST_2) when set."""
+def region_env(
+    env: Mapping[str, str],
+    name: str,
+    region: str = TARGET_REGION,
+    default: Optional[str] = None,
+    require_override: bool = False,
+) -> str:
+    """Read a PROBE_* setting, preferring a region-suffixed override (e.g. PROBE_BUCKET_US_WEST_2) when set.
+
+    When `require_override=True` and `region != TARGET_REGION`, raises a clear ValueError if the
+    region-specific override is missing instead of silently falling back to the us-east-1 name.
+    """
     suffix = region.upper().replace("-", "_")
     suffixed = f"{name}_{suffix}"
     if suffixed in env and env[suffixed]:
         return env[suffixed]
+    if require_override and region != TARGET_REGION:
+        raise ValueError(
+            f"Missing required {suffixed} for non-default region {region!r}; "
+            f"refusing to fall back to {TARGET_REGION} {name}"
+        )
     if default is None:
         return env[name]
     return env.get(name, default)
@@ -70,9 +85,9 @@ def aws_checks(env: Mapping[str, str] = os.environ, region: str = TARGET_REGION)
     lam = boto3.client("lambda", config=cfg)
     ec2 = boto3.client("ec2", config=cfg)
     sts = boto3.client("sts", config=cfg, endpoint_url=f"https://sts.{region}.amazonaws.com")
-    bucket = region_env(env, "PROBE_BUCKET", region)
+    bucket = region_env(env, "PROBE_BUCKET", region, require_override=True)
     obj_key = region_env(env, "PROBE_OBJECT_KEY", region, "probe.txt")
-    table = region_env(env, "PROBE_TABLE", region)
+    table = region_env(env, "PROBE_TABLE", region, require_override=True)
     key = json.loads(region_env(env, "PROBE_TABLE_KEY", region, '{"pk": {"S": "probe"}}'))
     fn_name = region_env(env, "PROBE_FUNCTION", region)
 

@@ -82,6 +82,11 @@ def test_probe_regions_defaults_and_parsing():
     assert region_env(env, "PROBE_BUCKET", "us-east-1") == "base-b"
     assert region_env(env, "PROBE_BUCKET", "us-west-2") == "west-b"
     assert region_env(env, "PROBE_BUCKET", "eu-west-1") == "base-b"
+    import pytest
+    with pytest.raises(ValueError, match="PROBE_BUCKET_EU_WEST_1"):
+        region_env(env, "PROBE_BUCKET", "eu-west-1", require_override=True)
+    with pytest.raises(ValueError, match="PROBE_TABLE_US_WEST_2"):
+        region_env({"PROBE_TABLE": "outage-probe"}, "PROBE_TABLE", "us-west-2", require_override=True)
 
 
 def test_run_multi_region_keeps_single_chain_and_signed_targets(tmp_path):

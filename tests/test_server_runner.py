@@ -1,6 +1,6 @@
 """Tests for the hardened spool uploader and chrony clock-sync filtering in probe.detect.
 
-Note: server/runner.py tests will be enabled once server/runner.py is approved and added.
+Runner acceptance tests are in tests/test_runner_acceptance.py.
 """
 import base64
 import json

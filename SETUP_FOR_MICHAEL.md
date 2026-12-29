@@ -1,6 +1,6 @@
 # Setup Steps for Michael (Human-Required Actions Only)
 
-Most automation is on the `mike_multi_network` branch (`server/runner.py` is still pending owner approval, so `nimbus-probe.service` stays disabled until it is added). The steps below require your credit card, ID verification, cloud console access, or founder approval.
+Most automation is on the `mike_multi_network` branch (including `server/runner.py`, which you approved on Dec 29, 2026). The steps below require your credit card, ID verification, cloud console access, or founder approval.
 
 **Recommended order:**
 0. Push `mike_multi_network` to your fork, get it reviewed (and merged by Ateeq if he agrees), then copy that commit's full 40-character SHA into `REPO_REF` in `server/cloud-init-gcp.yaml` and `server/cloud-init-oracle.yaml`. Cloud-init clones `https://github.com/ateeqkhan11/outage-telemetry.git` by default (override `REPO_URL` if the commit only exists on your fork) and refuses anything that is not a 40-character SHA.
@@ -74,9 +74,10 @@ On each VM (`gcp`, `oracle-a`, `oracle-b`):
    ```
 2. Copy the printed **public key** and commit it to `keys/<net>.pub`, and paste the printed provenance row into `keys/PROVENANCE.md` **before** starting the service.
 3. Edit `/etc/nimbus-probe/env` (as root) with that VM's AWS read-only credentials (static keys, or federation mode on Google: `AWS_ROLE_ARN` plus `AWS_WEB_IDENTITY_TOKEN_FILE`) and scoped R2 API token.
-4. Re-run `sudo bash server/setup.sh <net>` to validate `/etc/nimbus-probe/env` and enable and start `nimbus-uploader` (`systemctl enable --now nimbus-uploader`). Leave `nimbus-probe.service` disabled until `server/runner.py` is approved and added, then start and verify:
+4. Re-run `sudo bash server/setup.sh <net>` to validate `/etc/nimbus-probe/env`. Once validation passes, setup enables and starts both `nimbus-uploader` and `nimbus-probe` (`systemctl enable --now`). Then verify:
    ```bash
-   sudo systemctl status nimbus-uploader
+   sudo systemctl status nimbus-uploader nimbus-probe
+   sudo journalctl -u nimbus-probe -n 20
    chronyc tracking
    ```
 5. Confirm minute files appear in R2 and are pulled into the `data` branch by GitHub Actions in **shadow mode**.

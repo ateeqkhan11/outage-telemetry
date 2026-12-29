@@ -35,7 +35,7 @@ Azure is intentionally excluded because GitHub Actions already represents Micros
 
 ## 3. Always-On VM Runner Design
 
-> **Status note:** `server/runner.py` is **pending owner approval** and is not yet present on this branch. `server/systemd/nimbus-probe.service` is intentionally left disabled until `server/runner.py` is added. `server/uploader.py`, `server/setup.sh`, `server/wait_chrony.sh`, systemd units, cloud-init, and `probe/detect.py` chrony filtering are implemented.
+> **Status note:** `server/runner.py` is implemented on this branch (approved by Michael on Dec 29, 2026), and `server/setup.sh` enables and starts `nimbus-probe.service` once `/etc/nimbus-probe/env` passes validation. `server/uploader.py`, `server/setup.sh`, `server/wait_chrony.sh`, systemd units, cloud-init, and `probe/detect.py` chrony filtering are implemented.
 
 - **Cadence:** 6 wall-clock-aligned rounds per minute (10 seconds apart), matching GitHub and Cloudflare.
 - **Local append-only spool:** One signed, hash-chained `.jsonl` file per minute written atomically to `/var/lib/nimbus-probe/spool`.

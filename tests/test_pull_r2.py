@@ -45,9 +45,8 @@ def test_pull_r2_pulls_all_unpulled_days_and_tracks_state(tmp_path):
     head = json.loads((dst / "chains/gcp/head.json").read_text())
     assert head == {"seq": 6, "hash": h3, "at": "2026-12-29T00:00:00.000Z"}
 
-    # State file marks completed older day (2026-12-25) as pulled, not yesterday/today
-    state = json.loads((dst / "chains/gcp/pull_r2_state.json").read_text())
-    assert state["pulled_days"] == ["2026-12-25"]
+    # No day is ever marked permanently complete (no state file).
+    assert not (dst / "chains/gcp/pull_r2_state.json").exists()
 
     # Re-running is idempotent
     assert pull_network(remote, dst, "gcp", now=NOW) == 0
@@ -108,3 +107,45 @@ def test_pull_r2_refuses_differing_bytes_and_isolates_network_errors(tmp_path):
 def test_pull_r2_skips_cleanly_when_env_missing(tmp_path):
     rc = main(["--store", str(tmp_path), "--networks", "gcp,oracle-a,oracle-b"], env={})
     assert rc == 0
+
+
+def test_pull_r2_late_file_in_older_day_is_still_copied_within_retention(tmp_path):
+    """Reviewer scenario: an older day was pulled once, then a late file appears in it; it must still be copied."""
+    remote = LocalStore(tmp_path / "r2")
+    dst = tmp_path / "store"
+    r1, h1 = _linked_recs("gcp", "2026-12-24", "0100", 1, 2, GENESIS)
+    remote.put("runs/gcp/2026-12-24/0100.jsonl", to_jsonl(r1))
+    assert pull_network(remote, dst, "gcp", now=NOW) == 1
+    # A late file for 2026-12-24 shows up afterwards (e.g. uploaded late from the spool).
+    r2, h2 = _linked_recs("gcp", "2026-12-24", "0101", 3, 2, h1)
+    remote.put("runs/gcp/2026-12-24/0101.jsonl", to_jsonl(r2))
+    assert pull_network(remote, dst, "gcp", now=NOW) == 1
+    assert (dst / "runs/gcp/2026-12-24/0101.jsonl").exists()
+    assert json.loads((dst / "chains/gcp/head.json").read_text())["seq"] == 4
+    # Outside the retention window it is not considered.
+    r3, _ = _linked_recs("gcp", "2026-12-01", "0100", 1, 2, GENESIS, tag="old")
+    remote.put("runs/oracle-a/2026-12-01/0100.jsonl", to_jsonl(r3))
+    assert pull_network(remote, dst, "oracle-a", now=NOW, retention_days=14) == 0
+
+
+def test_pull_r2_only_parses_local_files_newer_than_head(tmp_path, monkeypatch):
+    import scripts.pull_r2 as pr
+    remote = LocalStore(tmp_path / "r2")
+    dst = tmp_path / "store"
+    r1, h1 = _linked_recs("gcp", "2026-12-20", "0100", 1, 2, GENESIS)
+    r2, h2 = _linked_recs("gcp", "2026-12-29", "0000", 3, 2, h1)
+    remote.put("runs/gcp/2026-12-20/0100.jsonl", to_jsonl(r1))
+    remote.put("runs/gcp/2026-12-29/0000.jsonl", to_jsonl(r2))
+    pull_network(remote, dst, "gcp", now=NOW)
+    assert json.loads((dst / "chains/gcp/head.json").read_text())["seq"] == 4
+    parsed = []
+    real = pr.load_segments
+
+    def spy(root, network, min_day=None):
+        segs = real(root, network, min_day=min_day)
+        parsed.extend(s.rel for s in segs)
+        return segs
+
+    monkeypatch.setattr(pr, "load_segments", spy)
+    pull_network(remote, dst, "gcp", now=NOW)
+    assert parsed == ["runs/gcp/2026-12-29/0000.jsonl"]

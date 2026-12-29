@@ -9,6 +9,7 @@
 // live inside AWS (an AWS outage would silence a counted network), and GitHub's own schedule is unreliable.
 import { AwsClient } from "aws4fetch";
 import { GENESIS, loadPrivate, seal } from "./chain.js";
+import { checkDeadman } from "./deadman.js";
 
 const REGION = "us-east-1";
 const NETWORK = "cloudflare";
@@ -165,6 +166,11 @@ export default {
   async scheduled(event, env, ctx) {
     const now = new Date(event.scheduledTime);
     ctx.waitUntil(dispatchGithub(env, now).then((m) => console.log("github:", m)));
+    if (env.DEADMAN_ENABLED === "1") {
+      ctx.waitUntil(checkDeadman(env, now).then((r) => {
+        if (!r.ok) console.warn("deadman stale:", r.stale.join(", "));
+      }));
+    }
     await probeMinute(env, now);
   },
 
@@ -176,6 +182,7 @@ export default {
     if (req.method !== "GET") return json({ error: "read only" }, 405);
     await ensureSchema(env.DB);
     if (url.pathname === "/head") return json(await getHead(env.DB));
+    if (url.pathname === "/deadman") return json(await checkDeadman(env, new Date()));
     if (url.pathname === "/runs") {
       const day = url.searchParams.get("day") || "";
       if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return json({ error: "day=YYYY-MM-DD required" }, 400);
